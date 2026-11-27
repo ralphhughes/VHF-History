@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vhf-history"
+version = "0.1.0"
+description = "Local VHF voice activity recorder and playback interface"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.30,<1",
+    "sounddevice>=0.5,<1",
+    "numpy>=1.26,<3",
+    "webrtcvad-wheels>=2.0.14,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[tool.setuptools.packages.find]
+include = ["vhf_history*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

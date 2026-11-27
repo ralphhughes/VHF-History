@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101923">
+  <title>VHF History</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.5 system-ui, sans-serif;
+      background: #101923;
+      color: #e8eef3;
+    }
+    * { box-sizing: border-box; }
+    body { max-width: 1120px; margin: 0 auto; padding: 1.25rem; }
+    h1 { margin: 0; font-size: 1.6rem; }
+    h2 { font-size: 1.15rem; }
+    button, select, input {
+      min-height: 44px;
+      padding: .55rem .8rem;
+      border: 1px solid #536576;
+      border-radius: .5rem;
+      color: inherit;
+      background: #1b2a38;
+      font: inherit;
+    }
+    button { cursor: pointer; }
+    button[aria-pressed="true"], .play { background: #145a52; border-color: #31b6a4; }
+    button:focus-visible, select:focus-visible, input:focus-visible {
+      outline: 3px solid #68d8c3;
+      outline-offset: 2px;
+    }
+    .panel { margin: 1rem 0; padding: 1rem; border: 1px solid #344655; border-radius: .75rem; background: #16222e; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+    .status { margin: .4rem 0 1rem; color: #b6c8d7; }
+    .status.error { color: #ffb1a8; }
+    .details { color: #b6c8d7; font-size: .9rem; }
+    .channel { display: flex; gap: .6rem; margin-top: .75rem; }
+    .table-wrap { overflow-x: auto; margin-top: .5rem; }
+    table { width: 100%; min-width: 760px; border-collapse: collapse; }
+    th, td { padding: .65rem .5rem; border-top: 1px solid #344655; text-align: left; vertical-align: middle; }
+    th { color: #b6c8d7; font-size: .9rem; font-weight: 600; }
+    .timestamp, .duration, .actions { white-space: nowrap; }
+    .waveform { display: block; width: 100%; min-width: 180px; height: 36px; color: #68d8c3; }
+    .actions { min-width: 220px; }
+    .actions button { margin-right: .35rem; }
+    .delete { background: #522b32; border-color: #9f5560; }
+    .clip-audio { display: block; width: 210px; height: 38px; min-height: 38px; margin-top: .35rem; }
+    .clip-audio[hidden] { display: none; }
+    .empty { color: #b6c8d7; padding: 1rem 0; }
+    @media (max-width: 520px) {
+      body { padding: .75rem; }
+      .actions { min-width: 190px; }
+      .clip-audio { width: 185px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>VHF History</h1>
+    <p id="status" class="status" role="status">Connecting to recorder…</p>
+  </header>
+
+  <section class="panel" aria-labelledby="radio-heading">
+    <h2 id="radio-heading">Radio channel</h2>
+    <p class="details">Change the radio manually, then select its channel here to label new clips.</p>
+    <div class="channel" role="group" aria-label="Select the radio's current channel">
+      <button type="button" data-channel="0" aria-pressed="false">Channel 0</button>
+      <button type="button" data-channel="16" aria-pressed="true">Channel 16</button>
+      <button type="button" data-channel="31" aria-pressed="false">Channel 31</button>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="device-heading">
+    <h2 id="device-heading">Audio input</h2>
+    <div class="row">
+      <label for="device">Input device</label>
+      <select id="device" aria-label="Audio input device"></select>
+      <button id="use-device" type="button">Use input</button>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="history-heading">
+    <div class="row">
+      <h2 id="history-heading" style="margin-right:auto">Recorded messages</h2>
+      <label for="day">Day</label>
+      <input id="day" type="date">
+      <button id="clear-day" type="button">All days</button>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+    <div id="recordings" aria-live="polite"></div>
+  </section>
+
+  <script>
+    const statusLine = document.querySelector("#status");
+    const recordingsNode = document.querySelector("#recordings");
+    const deviceSelect = document.querySelector("#device");
+    let recordings = [];
+
+    async function request(url, options) {
+      const response = await fetch(url, options);
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.detail || `Request failed (${response.status})`);
+      }
+      if (response.status === 204) return null;
+      return response.json();
+    }
+
+    async function updateStatus() {
+      try {
+        const state = await request("/api/status");
+        const error = state.error || state.startup_error;
+        statusLine.classList.toggle("error", Boolean(error));
+        statusLine.textContent = error
+          ? `Recorder unavailable: ${error}`
+          : state.running
+            ? `Recording speech on channel ${state.channel}${state.dropped_frames ? ` · ${state.dropped_frames} audio blocks dropped` : ""}`
+            : "Recorder is stopped.";
+        document.querySelectorAll("[data-channel]").forEach((button) => {
+          button.setAttribute("aria-pressed", String(button.dataset.channel === state.channel));
+        });
+      } catch (error) {
+        statusLine.classList.add("error");
+        statusLine.textContent = `Backend unavailable: ${error.message}`;
+      }
+    }
+
+    async function loadDevices() {
+      const devices = await request("/api/devices");
+      deviceSelect.replaceChildren();
+      if (!devices.length) {
+        const option = document.createElement("option");
+        option.textContent = "No audio inputs found";
+        option.value = "";
+        deviceSelect.append(option);
+        return;
+      }
+      for (const device of devices) {
+        const option = document.createElement("option");
+        option.value = device.id;
+        option.textContent = `${device.name} (${device.channels} input channels)`;
+        deviceSelect.append(option);
+      }
+      const status = await request("/api/status");
+      if (status.device_id !== null) deviceSelect.value = String(status.device_id);
+    }
+
+    function renderRecordings() {
+      const selectedDay = document.querySelector("#day").value;
+      const filtered = recordings.filter((recording) =>
+        !selectedDay || localDay(recording.started_at) === selectedDay
+      );
+      recordingsNode.replaceChildren();
+      if (!filtered.length) {
+        const empty = document.createElement("p");
+        empty.className = "empty";
+        empty.textContent = selectedDay ? "No messages on this day." : "No messages recorded yet.";
+        recordingsNode.append(empty);
+        return;
+      }
+      const wrapper = document.createElement("div");
+      wrapper.className = "table-wrap";
+      const table = document.createElement("table");
+      const header = document.createElement("thead");
+      const headings = document.createElement("tr");
+      for (const label of ["Timestamp", "Channel", "Waveform", "Length", "Actions"]) {
+        const cell = document.createElement("th");
+        cell.scope = "col";
+        cell.textContent = label;
+        headings.append(cell);
+      }
+      header.append(headings);
+      const body = document.createElement("tbody");
+      for (const recording of filtered) {
+        const row = document.createElement("tr");
+        const timestampCell = document.createElement("td");
+        timestampCell.className = "timestamp";
+        const time = document.createElement("time");
+        time.dateTime = recording.started_at;
+        time.textContent = new Date(recording.started_at).toLocaleString();
+        timestampCell.append(time);
+
+        const channelCell = document.createElement("td");
+        channelCell.textContent = recording.channel;
+
+        const waveformCell = document.createElement("td");
+        waveformCell.append(createWaveform(recording));
+
+        const durationCell = document.createElement("td");
+        durationCell.className = "duration";
+        durationCell.textContent = `${recording.duration_seconds}s`;
+
+        const actionsCell = document.createElement("td");
+        actionsCell.className = "actions";
+        const play = document.createElement("button");
+        play.className = "play";
+        play.type = "button";
+        play.textContent = "Play";
+        play.setAttribute("aria-label", `Play channel ${recording.channel} recording`);
+        play.addEventListener("click", () => {
+          const audio = actionsCell.querySelector("audio");
+          audio.hidden = false;
+          audio.play().catch((error) => {
+            statusLine.classList.add("error");
+            statusLine.textContent = `Could not play recording: ${error.message}`;
+          });
+        });
+
+        const remove = document.createElement("button");
+        remove.className = "delete";
+        remove.type = "button";
+        remove.textContent = "Delete";
+        remove.setAttribute("aria-label", `Delete channel ${recording.channel} recording`);
+        remove.addEventListener("click", async () => {
+          if (!window.confirm(`Permanently delete this recording from ${time.textContent}?`)) {
+            return;
+          }
+          const audio = actionsCell.querySelector("audio");
+          audio.pause();
+          try {
+            await request(`/api/recordings/${encodeURIComponent(recording.id)}`, {
+              method: "DELETE"
+            });
+            recordings = recordings.filter((item) => item.id !== recording.id);
+            renderRecordings();
+          } catch (error) {
+            statusLine.classList.add("error");
+            statusLine.textContent = `Could not delete recording: ${error.message}`;
+          }
+        });
+
+        const audio = document.createElement("audio");
+        audio.className = "clip-audio";
+        audio.controls = true;
+        audio.preload = "none";
+        audio.hidden = true;
+        audio.src = `/api/recordings/${encodeURIComponent(recording.id)}`;
+        audio.addEventListener("ended", renderRecordings, { once: true });
+        actionsCell.append(play, remove, audio);
+        row.append(timestampCell, channelCell, waveformCell, durationCell, actionsCell);
+        body.append(row);
+      }
+      table.append(header, body);
+      wrapper.append(table);
+      recordingsNode.append(wrapper);
+    }
+
+    function createWaveform(recording) {
+      const namespace = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(namespace, "svg");
+      svg.classList.add("waveform");
+      svg.setAttribute("viewBox", "0 0 128 36");
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", `Waveform for channel ${recording.channel}`);
+      const path = document.createElementNS(namespace, "path");
+      const peaks = recording.waveform || [];
+      const step = peaks.length ? 128 / peaks.length : 128;
+      path.setAttribute("d", peaks.map((peak, index) => {
+        const x = (index + 0.5) * step;
+        const height = Math.max(1.4, Math.min(30, peak * 0.3));
+        return `M${x.toFixed(2)} ${(18 - height / 2).toFixed(2)}V${(18 + height / 2).toFixed(2)}`;
+      }).join(""));
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", "currentColor");
+      path.setAttribute("stroke-width", Math.min(1.2, step * 0.7).toFixed(2));
+      path.setAttribute("stroke-linecap", "round");
+      svg.append(path);
+      return svg;
+    }
+
+    function localDay(timestamp) {
+      const date = new Date(timestamp);
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, "0");
+      const day = String(date.getDate()).padStart(2, "0");
+      return `${year}-${month}-${day}`;
+    }
+
+    async function loadRecordings() {
+      try {
+        const latest = await request("/api/recordings");
+        const changed = latest.length !== recordings.length ||
+          latest.some((item, index) => item.id !== recordings[index]?.id);
+        recordings = latest;
+        const playbackActive = [...document.querySelectorAll("audio")].some(
+          (audio) => !audio.paused && !audio.ended
+        );
+        if (!changed || playbackActive) return;
+        renderRecordings();
+      } catch (error) {
+        recordingsNode.textContent = `Could not load recordings: ${error.message}`;
+      }
+    }
+
+    document.querySelectorAll("[data-channel]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        try {
+          await request(`/api/channel/${button.dataset.channel}`, { method: "POST" });
+          await updateStatus();
+        } catch (error) {
+          statusLine.classList.add("error");
+          statusLine.textContent = error.message;
+        }
+      });
+    });
+
+    document.querySelector("#use-device").addEventListener("click", async () => {
+      try {
+        await request("/api/capture", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ device_id: deviceSelect.value ? Number(deviceSelect.value) : null })
+        });
+        await updateStatus();
+      } catch (error) {
+        statusLine.classList.add("error");
+        statusLine.textContent = error.message;
+      }
+    });
+    document.querySelector("#refresh").addEventListener("click", loadRecordings);
+    document.querySelector("#day").addEventListener("change", renderRecordings);
+    document.querySelector("#clear-day").addEventListener("click", () => {
+      document.querySelector("#day").value = "";
+      renderRecordings();
+    });
+
+    loadDevices().catch((error) => {
+      statusLine.classList.add("error");
+      statusLine.textContent = `Could not list audio inputs: ${error.message}`;
+    });
+    loadRecordings();
+    updateStatus();
+    window.setInterval(() => {
+      updateStatus();
+      loadRecordings();
+    }, 5000);
+  </script>
+</body>
+</html>

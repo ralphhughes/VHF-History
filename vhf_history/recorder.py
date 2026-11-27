@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import queue
+import re
+import sys
+import threading
+import wave
+from array import array
+from collections import deque
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Protocol
+from uuid import uuid4
+
+CHANNELS = ("0", "16", "31")
+CAPTURE_SAMPLE_RATE = 48_000
+RECORDING_SAMPLE_RATE = 16_000
+FRAME_MS = 30
+FRAME_BYTES = CAPTURE_SAMPLE_RATE * FRAME_MS // 1000 * 2
+RECORDING_NAME = re.compile(
+    r"(?P<timestamp>\d{8}T\d{12}Z)_ch(?P<channel>0|16|31)_(?P<id>[0-9a-f]{8})\.wav"
+)
+WAVEFORM_POINTS = 64
+_waveform_cache: dict[Path, tuple[int, int, float, list[int]]] = {}
+
+
+class VoiceDetector(Protocol):
+    def is_speech(self, frame: bytes, sample_rate: int) -> bool: ...
+
+
+class SpeechSegmenter:
+    def __init__(
+        self,
+        detector: VoiceDetector,
+        on_segment: Callable[[datetime, str, bytes], None],
+        channel: Callable[[], str],
+        *,
+        sample_rate: int = CAPTURE_SAMPLE_RATE,
+        frame_ms: int = FRAME_MS,
+        pre_roll_ms: int = 300,
+        trailing_silence_ms: int = 900,
+        max_segment_ms: int = 120_000,
+    ) -> None:
+        self.detector = detector
+        self.on_segment = on_segment
+        self.channel = channel
+        self.sample_rate = sample_rate
+        self.frame_ms = frame_ms
+        self.pre_roll = deque(maxlen=max(1, pre_roll_ms // frame_ms))
+        self.trailing_silence_frames = max(1, trailing_silence_ms // frame_ms)
+        self.max_segment_frames = max(1, max_segment_ms // frame_ms)
+        self.active_frames: list[bytes] = []
+        self.silence_frames = 0
+        self.started_at: datetime | None = None
+        self.active_channel: str | None = None
+
+    def process(self, frame: bytes) -> None:
+        if len(frame) != self.sample_rate * self.frame_ms // 1000 * 2:
+            raise ValueError("Audio frame has an unexpected length")
+
+        voiced = self.detector.is_speech(frame, self.sample_rate)
+        if not self.active_frames:
+            self.pre_roll.append(frame)
+            if not voiced:
+                return
+            now = datetime.now(timezone.utc)
+            self.started_at = now - timedelta(
+                milliseconds=(len(self.pre_roll) - 1) * self.frame_ms
+            )
+            self.active_channel = self.channel()
+            self.active_frames = list(self.pre_roll)
+            self.pre_roll.clear()
+            self.silence_frames = 0
+            return
+
+        self.active_frames.append(frame)
+        if len(self.active_frames) >= self.max_segment_frames:
+            self.flush()
+            return
+        if voiced:
+            self.silence_frames = 0
+            return
+
+        self.silence_frames += 1
+        if self.silence_frames >= self.trailing_silence_frames:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.active_frames and self.started_at and self.active_channel:
+            self.on_segment(
+                self.started_at, self.active_channel, b"".join(self.active_frames)
+            )
+        self.active_frames.clear()
+        self.pre_roll.clear()
+        self.silence_frames = 0
+        self.started_at = None
+        self.active_channel = None
+
+
+class AudioRecorder:
+    def __init__(self, recordings_dir: Path) -> None:
+        self.recordings_dir = recordings_dir
+        self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        self._channel = "16"
+        self._channel_lock = threading.Lock()
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=200)
+        self._stop_event = threading.Event()
+        self._stream = None
+        self._worker: threading.Thread | None = None
+        self._running = False
+        self._error: str | None = None
+        self._device_id: int | None = None
+        self._dropped_frames = 0
+        self._state_lock = threading.Lock()
+
+    def set_channel(self, channel: str) -> None:
+        if channel not in CHANNELS:
+            raise ValueError(f"Unsupported channel: {channel}")
+        with self._channel_lock:
+            self._channel = channel
+
+    def get_channel(self) -> str:
+        with self._channel_lock:
+            return self._channel
+
+    def status(self) -> dict[str, object]:
+        with self._state_lock:
+            return {
+                "running": self._running,
+                "error": self._error,
+                "device_id": self._device_id,
+                "dropped_frames": self._dropped_frames,
+                "channel": self.get_channel(),
+            }
+
+    def start(self, device_id: int | None = None) -> None:
+        self.stop()
+        import sounddevice as sd
+        import webrtcvad
+
+        self._stop_event.clear()
+        self._queue = queue.Queue(maxsize=200)
+        detector = webrtcvad.Vad(2)
+        segmenter = SpeechSegmenter(detector, self._save_segment, self.get_channel)
+
+        def process_audio() -> None:
+            pending = bytearray()
+            try:
+                while not self._stop_event.is_set() or not self._queue.empty():
+                    try:
+                        chunk = self._queue.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if chunk is None:
+                        continue
+                    pending.extend(chunk)
+                    while len(pending) >= FRAME_BYTES:
+                        frame = bytes(pending[:FRAME_BYTES])
+                        del pending[:FRAME_BYTES]
+                        segmenter.process(frame)
+                segmenter.flush()
+            except Exception as exc:
+                self._stop_event.set()
+                with self._state_lock:
+                    self._error = f"Audio processing failed: {exc}"
+                    self._running = False
+
+        def audio_callback(indata, frames, time_info, status) -> None:
+            if self._stop_event.is_set():
+                return
+            if status:
+                with self._state_lock:
+                    self._error = str(status)
+            try:
+                self._queue.put_nowait(bytes(indata))
+            except queue.Full:
+                with self._state_lock:
+                    self._dropped_frames += 1
+
+        self._worker = threading.Thread(target=process_audio, daemon=True)
+        self._worker.start()
+        try:
+            self._stream = sd.InputStream(
+                samplerate=CAPTURE_SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=FRAME_BYTES // 2,
+                device=device_id,
+                callback=audio_callback,
+            )
+            self._stream.start()
+        except Exception as exc:
+            self._stop_event.set()
+            self._worker.join()
+            self._worker = None
+            stream = self._stream
+            self._stream = None
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception as close_error:
+                    exc.add_note(f"Could not close the failed audio stream: {close_error}")
+            with self._state_lock:
+                self._running = False
+                self._error = str(exc)
+            raise
+
+        with self._state_lock:
+            self._running = True
+            self._error = None
+            self._device_id = device_id
+            self._dropped_frames = 0
+
+    def stop(self) -> None:
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            stream.stop()
+            stream.close()
+        worker = self._worker
+        if worker is not None:
+            self._stop_event.set()
+            worker.join()
+            self._worker = None
+        with self._state_lock:
+            self._running = False
+
+    def _save_segment(self, started_at: datetime, channel: str, pcm: bytes) -> None:
+        import numpy as np
+
+        samples = np.frombuffer(pcm, dtype=np.int16)
+        if samples.size % 3:
+            raise ValueError(
+                "Captured audio length is not divisible by the resampling ratio"
+            )
+        # A three-sample box filter keeps VHF speech in band while reducing 48 kHz to 16 kHz.
+        samples_16k = (
+            samples.reshape(-1, 3).astype(np.int32).sum(axis=1) // 3
+        ).astype(np.int16)
+        timestamp = started_at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        filename = f"{timestamp}_ch{channel}_{uuid4().hex[:8]}.wav"
+        path = self.recordings_dir / filename
+        temporary_path = path.with_suffix(".wav.tmp")
+        with wave.open(str(temporary_path), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(RECORDING_SAMPLE_RATE)
+            output.writeframes(samples_16k.tobytes())
+        temporary_path.replace(path)
+
+
+def waveform_peaks(pcm: bytes, point_count: int = WAVEFORM_POINTS) -> list[int]:
+    if point_count < 1:
+        raise ValueError("Waveform point count must be positive")
+    if len(pcm) % 2:
+        raise ValueError("16-bit PCM data must have an even byte length")
+
+    samples = array("h")
+    samples.frombytes(pcm)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return []
+
+    bucket_count = min(point_count, len(samples))
+    peaks = []
+    for index in range(bucket_count):
+        start = index * len(samples) // bucket_count
+        end = (index + 1) * len(samples) // bucket_count
+        peak = max(abs(samples[sample]) for sample in range(start, end))
+        peaks.append(round(peak * 100 / 32768))
+    return peaks
+
+
+def delete_recording_file(recordings_dir: Path, recording_id: str) -> bool:
+    if not RECORDING_NAME.fullmatch(recording_id):
+        return False
+    path = recordings_dir / recording_id
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    _waveform_cache.pop(path, None)
+    return True
+
+
+def list_recordings(recordings_dir: Path) -> list[dict[str, object]]:
+    recordings = []
+    found_paths: set[Path] = set()
+    for path in recordings_dir.glob("*.wav"):
+        match = RECORDING_NAME.fullmatch(path.name)
+        if match is None:
+            continue
+        try:
+            metadata = path.stat()
+        except FileNotFoundError:
+            continue
+        found_paths.add(path)
+        cached = _waveform_cache.get(path)
+        if cached and (cached[0], cached[1]) == (metadata.st_mtime_ns, metadata.st_size):
+            duration, peaks = cached[2], cached[3]
+        else:
+            try:
+                with wave.open(str(path), "rb") as audio:
+                    frame_count = audio.getnframes()
+                    duration = round(frame_count / audio.getframerate(), 1)
+                    peaks = waveform_peaks(audio.readframes(frame_count))
+            except FileNotFoundError:
+                found_paths.discard(path)
+                continue
+            _waveform_cache[path] = (
+                metadata.st_mtime_ns,
+                metadata.st_size,
+                duration,
+                peaks,
+            )
+        started = datetime.strptime(
+            match.group("timestamp"), "%Y%m%dT%H%M%S%fZ"
+        ).replace(tzinfo=timezone.utc)
+        recordings.append(
+            {
+                "id": path.name,
+                "started_at": started.isoformat(),
+                "channel": match.group("channel"),
+                "duration_seconds": duration,
+                "waveform": peaks,
+            }
+        )
+    for stale_path in _waveform_cache.keys() - found_paths:
+        del _waveform_cache[stale_path]
+    return sorted(
+        recordings,
+        key=lambda recording: str(recording["started_at"]),
+        reverse=True,
+    )

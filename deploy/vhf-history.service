@@ -1,0 +1,18 @@
+[Unit]
+Description=VHF History voice activity recorder
+After=network.target
+
+[Service]
+Type=simple
+User=ralph
+Group=ralph
+SupplementaryGroups=audio
+WorkingDirectory=/home/ralph/vhf-history
+Environment=VHF_RECORDINGS_DIR=/home/ralph/vhf-history/recordings
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ralph/vhf-history/.venv/bin/uvicorn vhf_history.app:app --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
