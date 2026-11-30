@@ -16,6 +16,7 @@ from vhf_history.recorder import (
     RECORDING_NAME,
     delete_recording_file,
     list_recordings,
+    storage_status,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -91,9 +92,20 @@ def restart_capture(request: CaptureRequest) -> dict[str, object]:
     return recorder.status()
 
 
+@app.delete("/api/capture")
+def stop_capture() -> dict[str, object]:
+    recorder.stop()
+    return recorder.status()
+
+
 @app.get("/api/recordings")
 def get_recordings() -> list[dict[str, object]]:
     return list_recordings(RECORDINGS_DIR)
+
+
+@app.get("/api/storage")
+def get_storage() -> dict[str, int]:
+    return storage_status(RECORDINGS_DIR)
 
 
 @app.get("/api/recordings/{recording_id}")

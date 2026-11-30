@@ -10,6 +10,7 @@ from vhf_history.recorder import (
     SpeechSegmenter,
     delete_recording_file,
     list_recordings,
+    storage_status,
     waveform_peaks,
 )
 
@@ -30,22 +31,60 @@ def test_silence_is_not_saved_and_speech_keeps_short_context() -> None:
         MarkerDetector(),
         lambda started_at, channel, audio: saved.append((started_at, channel, audio)),
         lambda: "16",
-        pre_roll_ms=30,
+        pre_roll_ms=150,
         trailing_silence_ms=60,
     )
 
     segmenter.process(frame())
-    assert saved == []
-    segmenter.process(frame(1))
-    segmenter.process(frame())
-    assert saved == []
-    segmenter.process(frame())
+    for _ in range(8):
+        segmenter.process(frame(1))
+    for _ in range(2):
+        segmenter.process(frame())
 
     assert len(saved) == 1
     started_at, channel, audio = saved[0]
     assert started_at.tzinfo is not None
     assert channel == "16"
-    assert len(audio) == FRAME_BYTES * 3
+    assert len(audio) == FRAME_BYTES * 11
+
+
+def test_short_click_is_not_saved() -> None:
+    saved: list[tuple[datetime, str, bytes]] = []
+    segmenter = SpeechSegmenter(
+        MarkerDetector(),
+        lambda started_at, channel, audio: saved.append((started_at, channel, audio)),
+        lambda: "16",
+    )
+
+    for _ in range(2):
+        segmenter.process(frame(1))
+    for _ in range(50):
+        segmenter.process(frame())
+
+    assert saved == []
+
+
+def test_default_trailing_silence_keeps_brief_pauses_in_one_segment() -> None:
+    saved: list[tuple[datetime, str, bytes]] = []
+    segmenter = SpeechSegmenter(
+        MarkerDetector(),
+        lambda started_at, channel, audio: saved.append((started_at, channel, audio)),
+        lambda: "16",
+    )
+
+    for _ in range(5):
+        segmenter.process(frame(1))
+    for _ in range(49):
+        segmenter.process(frame())
+    assert saved == []
+
+    for _ in range(5):
+        segmenter.process(frame(1))
+    for _ in range(50):
+        segmenter.process(frame())
+
+    assert len(saved) == 1
+    assert len(saved[0][2]) == FRAME_BYTES * 109
 
 
 def test_channel_is_fixed_when_speech_starts() -> None:
@@ -57,11 +96,11 @@ def test_channel_is_fixed_when_speech_starts() -> None:
             (started_at, recorded_channel, audio)
         ),
         lambda: channel[0],
-        pre_roll_ms=30,
         trailing_silence_ms=30,
     )
 
-    segmenter.process(frame(1))
+    for _ in range(8):
+        segmenter.process(frame(1))
     channel[0] = "31"
     segmenter.process(frame())
 
@@ -74,15 +113,14 @@ def test_long_speech_is_split_into_bounded_segments() -> None:
         MarkerDetector(),
         lambda started_at, channel, audio: saved.append((started_at, channel, audio)),
         lambda: "31",
-        max_segment_ms=60,
+        max_segment_ms=300,
     )
 
-    segmenter.process(frame(1))
-    segmenter.process(frame(1))
-    segmenter.process(frame(1))
+    for _ in range(20):
+        segmenter.process(frame(1))
 
-    assert len(saved) == 1
-    assert len(saved[0][2]) == FRAME_BYTES * 2
+    assert len(saved) == 2
+    assert all(len(segment[2]) == FRAME_BYTES * 10 for segment in saved)
 
 
 def test_waveform_peaks_are_normalized_per_bucket() -> None:
@@ -104,6 +142,20 @@ def test_recording_listing_includes_cached_waveform_and_duration() -> None:
         recording = list_recordings(recordings_dir)[0]
         assert recording["duration_seconds"] == 1.0
         assert recording["waveform"] == [0] * 64
+
+
+def test_storage_status_counts_recordings_and_reports_partition_space() -> None:
+    with TemporaryDirectory() as directory:
+        recordings_dir = Path(directory)
+        recording = recordings_dir / "20261127T123456000000Z_ch16_1234abcd.wav"
+        recording.write_bytes(b"recording-data")
+        (recordings_dir / "unmanaged.wav").write_bytes(b"not-a-recording")
+
+        status = storage_status(recordings_dir)
+
+        assert status["recordings_bytes"] == len(b"recording-data")
+        assert status["disk_total_bytes"] > 0
+        assert 0 <= status["disk_free_bytes"] <= status["disk_total_bytes"]
 
 
 def test_delete_recording_rejects_invalid_paths_and_removes_valid_clip() -> None:

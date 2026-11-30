@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import queue
 import re
+import shutil
 import sys
 import threading
 import wave
@@ -17,6 +18,9 @@ CAPTURE_SAMPLE_RATE = 48_000
 RECORDING_SAMPLE_RATE = 16_000
 FRAME_MS = 30
 FRAME_BYTES = CAPTURE_SAMPLE_RATE * FRAME_MS // 1000 * 2
+SPEECH_TRIGGER_WINDOW_FRAMES = 5
+SPEECH_TRIGGER_FRAMES = 3
+MIN_SPEECH_FRAMES = 8
 RECORDING_NAME = re.compile(
     r"(?P<timestamp>\d{8}T\d{12}Z)_ch(?P<channel>0|16|31)_(?P<id>[0-9a-f]{8})\.wav"
 )
@@ -38,7 +42,7 @@ class SpeechSegmenter:
         sample_rate: int = CAPTURE_SAMPLE_RATE,
         frame_ms: int = FRAME_MS,
         pre_roll_ms: int = 300,
-        trailing_silence_ms: int = 900,
+        trailing_silence_ms: int = 1500,
         max_segment_ms: int = 120_000,
     ) -> None:
         self.detector = detector
@@ -46,10 +50,16 @@ class SpeechSegmenter:
         self.channel = channel
         self.sample_rate = sample_rate
         self.frame_ms = frame_ms
-        self.pre_roll = deque(maxlen=max(1, pre_roll_ms // frame_ms))
+        self.pre_roll: deque[tuple[bytes, bool]] = deque(
+            maxlen=max(1, pre_roll_ms // frame_ms)
+        )
+        self.speech_history: deque[bool] = deque(
+            maxlen=SPEECH_TRIGGER_WINDOW_FRAMES
+        )
         self.trailing_silence_frames = max(1, trailing_silence_ms // frame_ms)
         self.max_segment_frames = max(1, max_segment_ms // frame_ms)
         self.active_frames: list[bytes] = []
+        self.speech_frames = 0
         self.silence_frames = 0
         self.started_at: datetime | None = None
         self.active_channel: str | None = None
@@ -60,20 +70,26 @@ class SpeechSegmenter:
 
         voiced = self.detector.is_speech(frame, self.sample_rate)
         if not self.active_frames:
-            self.pre_roll.append(frame)
-            if not voiced:
+            self.pre_roll.append((frame, voiced))
+            self.speech_history.append(voiced)
+            if sum(self.speech_history) < SPEECH_TRIGGER_FRAMES:
                 return
             now = datetime.now(timezone.utc)
             self.started_at = now - timedelta(
                 milliseconds=(len(self.pre_roll) - 1) * self.frame_ms
             )
             self.active_channel = self.channel()
-            self.active_frames = list(self.pre_roll)
+            self.active_frames = [buffered_frame for buffered_frame, _ in self.pre_roll]
+            self.speech_frames = sum(
+                buffered_voiced for _, buffered_voiced in self.pre_roll
+            )
             self.pre_roll.clear()
             self.silence_frames = 0
             return
 
         self.active_frames.append(frame)
+        if voiced:
+            self.speech_frames += 1
         if len(self.active_frames) >= self.max_segment_frames:
             self.flush()
             return
@@ -86,12 +102,18 @@ class SpeechSegmenter:
             self.flush()
 
     def flush(self) -> None:
-        if self.active_frames and self.started_at and self.active_channel:
+        if (
+            self.speech_frames >= MIN_SPEECH_FRAMES
+            and self.started_at
+            and self.active_channel
+        ):
             self.on_segment(
                 self.started_at, self.active_channel, b"".join(self.active_frames)
             )
         self.active_frames.clear()
         self.pre_roll.clear()
+        self.speech_history.clear()
+        self.speech_frames = 0
         self.silence_frames = 0
         self.started_at = None
         self.active_channel = None
@@ -140,7 +162,7 @@ class AudioRecorder:
 
         self._stop_event.clear()
         self._queue = queue.Queue(maxsize=200)
-        detector = webrtcvad.Vad(2)
+        detector = webrtcvad.Vad(3)
         segmenter = SpeechSegmenter(detector, self._save_segment, self.get_channel)
 
         def process_audio() -> None:
@@ -333,3 +355,21 @@ def list_recordings(recordings_dir: Path) -> list[dict[str, object]]:
         key=lambda recording: str(recording["started_at"]),
         reverse=True,
     )
+
+
+def storage_status(recordings_dir: Path) -> dict[str, int]:
+    recordings_bytes = 0
+    for path in recordings_dir.glob("*.wav"):
+        if RECORDING_NAME.fullmatch(path.name) is None:
+            continue
+        try:
+            recordings_bytes += path.stat().st_size
+        except FileNotFoundError:
+            continue
+
+    usage = shutil.disk_usage(recordings_dir)
+    return {
+        "recordings_bytes": recordings_bytes,
+        "disk_total_bytes": usage.total,
+        "disk_free_bytes": usage.free,
+    }

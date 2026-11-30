@@ -40,11 +40,17 @@ may prompt for the Pi user's password. Override the host with
 
 Open `http://<device-address>:8000` from a device on your local network. Choose
 the USB soundcard input in the interface and press **Use input** if the default
-input did not start. The page shows the current capture status and refreshes the
-recording list every five seconds. The history table shows each clip's
-timestamp, channel, waveform, duration and actions. Deleting a clip permanently
-removes it after a confirmation prompt. Use the date filter to find messages
-from a particular day.
+input did not start. **Stop input** halts capture without stopping the web app;
+the page displays whether capture is active, stopped, or reporting a warning,
+shows recording and partition disk usage, and refreshes the recording list every
+five seconds. The history table uses `YYYY-MM-DD` dates and displays at most the
+newest 25 matches; use the day filter to narrow older results. Clicking **Play**
+opens full-width playback controls beneath that recording. The disk bar
+distinguishes recordings, other data and free space. The table shows each clip's
+timestamp, channel, waveform, duration and actions. Deleting a clip
+permanently removes it immediately. Use the date filter to find messages from a
+particular day. Recorder controls and disk details are grouped in the collapsed
+**Settings & status** panel, which keeps a compact capture indicator visible.
 
 The interface has no login or encryption. Keep it on a trusted local network
 and do not expose port 8000 through a public address or tunnel.
@@ -52,10 +58,13 @@ and do not expose port 8000 through a public address or tunnel.
 Recordings are stored under `recordings/` by default. Set
 `VHF_RECORDINGS_DIR` to use another directory. Clips are mono, 16 kHz WAV;
 the USB input is captured at 48 kHz and downsampled for storage. WebRTC Voice
-Activity Detection skips non-speech input and keeps a short pre-roll and
-trailing pause so the start/end of messages are less likely to be cut off. Long
-transmissions are split into clips of at most two minutes. Files are retained
-until manually removed.
+Activity Detection uses its most aggressive setting, requires several
+speech-classified frames to start a clip, and discards clips with under 240 ms
+of detected speech. This reduces false clips from clicks, but cannot guarantee
+that persistent interference will never resemble speech. Clips keep a 300 ms
+pre-roll and 1.5 s trailing pause so message beginnings and endings are less
+likely to be cut off. Long transmissions are split into clips of at most two
+minutes. Files are retained until manually removed.
 
 The app starts capture from the system's default input on launch. If capture
 cannot start, the error is shown in the page; select an available audio input
