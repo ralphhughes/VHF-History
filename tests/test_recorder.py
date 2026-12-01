@@ -1,5 +1,5 @@
 from array import array
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import wave
@@ -144,6 +144,47 @@ def test_recording_listing_includes_cached_waveform_and_duration() -> None:
         assert recording["waveform"] == [0] * 64
 
 
+def test_recording_listing_filters_date_range_and_limits_waveform_work() -> None:
+    with TemporaryDirectory() as directory:
+        recordings_dir = Path(directory)
+        recording_ids = [
+            "20261127T115959000000Z_ch16_aaaa0001.wav",
+            "20261127T120000000000Z_ch16_aaaa0002.wav",
+            "20261127T125959000000Z_ch16_aaaa0003.wav",
+            "20261127T130000000000Z_ch16_aaaa0004.wav",
+        ]
+        for recording_id in recording_ids:
+            path = recordings_dir / recording_id
+            with wave.open(str(path), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(16_000)
+                output.writeframes(array("h", [0] * 16).tobytes())
+
+        recordings = list_recordings(
+            recordings_dir,
+            start=datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc),
+            end=datetime(2026, 11, 27, 13, 0, tzinfo=timezone.utc),
+            limit=1,
+        )
+
+        assert [recording["id"] for recording in recordings] == [recording_ids[2]]
+
+
+def test_recording_listing_keeps_unreadable_wav_visible_for_deletion() -> None:
+    with TemporaryDirectory() as directory:
+        recordings_dir = Path(directory)
+        recording_id = "20261127T123456000000Z_ch16_1234abcd.wav"
+        (recordings_dir / recording_id).write_bytes(b"")
+
+        recording = list_recordings(recordings_dir)[0]
+
+        assert recording["id"] == recording_id
+        assert recording["duration_seconds"] is None
+        assert recording["waveform"] == []
+        assert recording["waveform_error"] == "Unreadable WAV (EOFError)"
+
+
 def test_storage_status_counts_recordings_and_reports_partition_space() -> None:
     with TemporaryDirectory() as directory:
         recordings_dir = Path(directory)
@@ -164,9 +205,13 @@ def test_delete_recording_rejects_invalid_paths_and_removes_valid_clip() -> None
         recording_id = "20261127T123456000000Z_ch16_1234abcd.wav"
         recording = recordings_dir / recording_id
         recording.write_bytes(b"recording")
+        transcription = recording.with_suffix(".transcription.json")
+        transcription.write_text("{}", encoding="utf-8")
 
         assert not delete_recording_file(recordings_dir, "../outside.wav")
         assert recording.exists()
+        assert transcription.exists()
         assert delete_recording_file(recordings_dir, recording_id)
         assert not recording.exists()
+        assert not transcription.exists()
         assert not delete_recording_file(recordings_dir, recording_id)

@@ -61,6 +61,19 @@
     .actions { min-width: 220px; }
     .actions button { margin-right: .35rem; }
     .delete { background: #522b32; border-color: #9f5560; }
+    .transcribe { background: #23415b; }
+    .transcription-error, .recording-error { display: block; color: #ffb1a8; font-size: .85rem; white-space: normal; overflow-wrap: anywhere; }
+    dialog {
+      width: min(42rem, calc(100vw - 2rem));
+      max-height: 85vh;
+      overflow-y: auto;
+      border: 1px solid #536576;
+      border-radius: .75rem;
+      color: inherit;
+      background: #16222e;
+    }
+    dialog::backdrop { background: rgb(0 0 0 / 70%); }
+    .transcription-text { max-height: 45vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
     .playback-row td { background: #1b2a38; }
     .playback-controls { display: flex; align-items: center; gap: .75rem; }
     .clip-audio { flex: 1; width: 100%; min-width: 0; height: 48px; min-height: 48px; }
@@ -118,13 +131,13 @@
       <section class="settings-section" aria-labelledby="storage-heading">
         <h2 id="storage-heading">Disk space</h2>
         <div id="storage-bar" class="storage-bar" role="img" aria-label="Loading storage usage">
-          <span id="storage-recordings-segment" class="storage-segment storage-recordings"></span>
           <span id="storage-other-segment" class="storage-segment storage-other"></span>
+          <span id="storage-recordings-segment" class="storage-segment storage-recordings"></span>
           <span id="storage-free-segment" class="storage-segment storage-free"></span>
         </div>
         <ul class="storage-legend">
+          <li><span class="storage-swatch storage-swatch-other"></span>System data <strong id="storage-other-value">—</strong></li>
           <li><span class="storage-swatch storage-swatch-recordings"></span>Recordings <strong id="storage-recordings-value">—</strong></li>
-          <li><span class="storage-swatch storage-swatch-other"></span>Other data <strong id="storage-other-value">—</strong></li>
           <li><span class="storage-swatch storage-swatch-free"></span>Free space <strong id="storage-free-value">—</strong></li>
         </ul>
         <p id="storage-status" class="status" role="status">Checking disk usage…</p>
@@ -150,7 +163,18 @@
       <button id="refresh" type="button">Refresh</button>
     </div>
     <div id="recordings" aria-live="polite"></div>
+    <p id="transcription-notice" class="status" role="status" hidden></p>
   </section>
+
+  <dialog id="transcription-dialog" aria-labelledby="transcription-title">
+    <h2 id="transcription-title">Transcription</h2>
+    <p id="transcription-model" class="details"></p>
+    <h3>Detected phrases</h3>
+    <p id="transcription-phrases"></p>
+    <h3>Full transcript</h3>
+    <pre id="transcription-text" class="transcription-text"></pre>
+    <button id="close-transcription" type="button">Close</button>
+  </dialog>
 
   <script>
     const statusLine = document.querySelector("#status");
@@ -160,6 +184,11 @@
     const dayInput = document.querySelector("#day");
     const dayPicker = document.querySelector("#day-picker");
     const stopInputButton = document.querySelector("#stop-input");
+    const transcriptionDialog = document.querySelector("#transcription-dialog");
+    const transcriptionModel = document.querySelector("#transcription-model");
+    const transcriptionPhrases = document.querySelector("#transcription-phrases");
+    const transcriptionText = document.querySelector("#transcription-text");
+    const transcriptionNotice = document.querySelector("#transcription-notice");
     const storageStatusLine = document.querySelector("#storage-status");
     const storageBar = document.querySelector("#storage-bar");
     const storageSegments = {
@@ -174,6 +203,7 @@
     };
     const maxTableRows = 25;
     let recordings = [];
+    let storageRefreshTimer;
 
     function showStatus(
       message,
@@ -186,6 +216,18 @@
       settingsSummaryStatus.classList.remove("running", "warning", "error");
       if (state) settingsSummaryStatus.classList.add(state);
       settingsSummaryStatus.textContent = summary;
+    }
+
+    function showTranscriptionNotice(message) {
+      transcriptionNotice.classList.add("error");
+      transcriptionNotice.textContent = message;
+      transcriptionNotice.hidden = false;
+    }
+
+    function clearTranscriptionNotice() {
+      transcriptionNotice.classList.remove("error");
+      transcriptionNotice.textContent = "";
+      transcriptionNotice.hidden = true;
     }
 
     function formatBytes(bytes) {
@@ -283,6 +325,11 @@
       }
     }
 
+    function scheduleStorageRefresh() {
+      window.clearTimeout(storageRefreshTimer);
+      storageRefreshTimer = window.setTimeout(loadStorage, 1500);
+    }
+
     async function loadDevices() {
       const devices = await request("/api/devices");
       deviceSelect.replaceChildren();
@@ -305,10 +352,7 @@
 
     function renderRecordings() {
       const selectedDay = dayInput.value;
-      const filtered = recordings.filter((recording) =>
-        !selectedDay || localDay(recording.started_at) === selectedDay
-      );
-      const visible = filtered.slice(0, maxTableRows);
+      const visible = recordings.slice(0, maxTableRows);
       recordingsNode.replaceChildren();
       if (!visible.length) {
         const empty = document.createElement("p");
@@ -317,11 +361,10 @@
         recordingsNode.append(empty);
         return;
       }
-      if (filtered.length > visible.length) {
+      if (recordings.length > visible.length) {
         const summary = document.createElement("p");
         summary.className = "details";
-        summary.textContent =
-          `Showing the newest ${visible.length} of ${filtered.length} matching messages.`;
+        summary.textContent = `Showing the newest ${visible.length} matching messages.`;
         recordingsNode.append(summary);
       }
       const wrapper = document.createElement("div");
@@ -354,7 +397,9 @@
 
         const durationCell = document.createElement("td");
         durationCell.className = "duration";
-        durationCell.textContent = `${recording.duration_seconds}s`;
+        durationCell.textContent = recording.duration_seconds === null
+          ? "Unavailable"
+          : `${recording.duration_seconds}s`;
 
         const actionsCell = document.createElement("td");
         actionsCell.className = "actions";
@@ -363,6 +408,66 @@
         play.type = "button";
         play.textContent = "Play";
         play.setAttribute("aria-label", `Play channel ${recording.channel} recording`);
+        if (recording.waveform_error) {
+          play.disabled = true;
+          play.title = recording.waveform_error;
+        }
+
+        const transcriptionStatus = recording.transcription_status || "not_started";
+        const transcriptionButton = document.createElement("button");
+        transcriptionButton.type = "button";
+        if (transcriptionStatus === "completed") {
+          transcriptionButton.textContent = "Info";
+          transcriptionButton.setAttribute(
+            "aria-label",
+            `View transcription for channel ${recording.channel} recording`
+          );
+          transcriptionButton.addEventListener("click", async () => {
+            clearTranscriptionNotice();
+            try {
+              const details = await request(
+                `/api/recordings/${encodeURIComponent(recording.id)}/transcription`
+              );
+              transcriptionModel.textContent = `Model: ${details.model}`;
+              transcriptionPhrases.textContent = details.detected_phrases.length
+                ? details.detected_phrases.join(", ")
+                : "No predefined phrases matched.";
+              transcriptionText.textContent = details.text || "No words were recognized.";
+              transcriptionDialog.showModal();
+            } catch (error) {
+              showTranscriptionNotice(`Could not load transcription: ${error.message}`);
+            }
+          });
+        } else {
+          transcriptionButton.className = "transcribe";
+          transcriptionButton.textContent =
+            transcriptionStatus === "failed" ? "Retry" : "Transcribe";
+          transcriptionButton.disabled =
+            transcriptionStatus === "queued" || transcriptionStatus === "processing";
+          if (transcriptionStatus === "queued") {
+            transcriptionButton.textContent = "Queued…";
+          } else if (transcriptionStatus === "processing") {
+            transcriptionButton.textContent = "Transcribing…";
+          }
+          transcriptionButton.setAttribute(
+            "aria-label",
+            `Transcribe channel ${recording.channel} recording`
+          );
+          transcriptionButton.addEventListener("click", async () => {
+            transcriptionButton.disabled = true;
+            clearTranscriptionNotice();
+            try {
+              await request(
+                `/api/recordings/${encodeURIComponent(recording.id)}/transcription`,
+                { method: "POST" }
+              );
+              await loadRecordings();
+            } catch (error) {
+              transcriptionButton.disabled = false;
+              showTranscriptionNotice(`Could not start transcription: ${error.message}`);
+            }
+          });
+        }
 
         const remove = document.createElement("button");
         remove.className = "delete";
@@ -416,13 +521,26 @@
             });
             recordings = recordings.filter((item) => item.id !== recording.id);
             renderRecordings();
-            await loadStorage();
+            await loadRecordings(true);
+            scheduleStorageRefresh();
           } catch (error) {
             showStatus(`Could not delete recording: ${error.message}`, "error");
           }
         });
 
-        actionsCell.append(play, remove);
+        actionsCell.append(play, transcriptionButton, remove);
+        if (recording.waveform_error) {
+          const failure = document.createElement("span");
+          failure.className = "recording-error";
+          failure.textContent = `Audio file error: ${recording.waveform_error}`;
+          actionsCell.append(failure);
+        }
+        if (transcriptionStatus === "failed" && recording.transcription_error) {
+          const failure = document.createElement("span");
+          failure.className = "transcription-error";
+          failure.textContent = `Transcription failed: ${recording.transcription_error}`;
+          actionsCell.append(failure);
+        }
         row.append(timestampCell, channelCell, waveformCell, durationCell, actionsCell);
         body.append(row, playbackRow);
       }
@@ -479,16 +597,29 @@
       return `${localDay(timestamp)} ${time}`;
     }
 
-    async function loadRecordings() {
+    async function loadRecordings(force = false) {
+      if (dayInput.value && !isValidDay(dayInput.value)) return;
       try {
-        const latest = await request("/api/recordings");
+        const parameters = new URLSearchParams({ limit: String(maxTableRows + 1) });
+        if (dayInput.value) {
+          const start = new Date(`${dayInput.value}T00:00:00`);
+          const end = new Date(start);
+          end.setDate(end.getDate() + 1);
+          parameters.set("start", start.toISOString());
+          parameters.set("end", end.toISOString());
+        }
+        const latest = await request(`/api/recordings?${parameters.toString()}`);
         const changed = latest.length !== recordings.length ||
-          latest.some((item, index) => item.id !== recordings[index]?.id);
+          latest.some((item, index) =>
+            item.id !== recordings[index]?.id ||
+            item.transcription_status !== recordings[index]?.transcription_status ||
+            item.transcription_error !== recordings[index]?.transcription_error
+          );
         const playbackActive = [...document.querySelectorAll("audio")].some(
           (audio) => !audio.paused && !audio.ended
         );
         const playbackExpanded = document.querySelector(".playback-row:not([hidden])");
-        if (!changed || playbackActive || playbackExpanded) return;
+        if ((!force && !changed) || playbackActive || playbackExpanded) return;
         recordings = latest;
         renderRecordings();
       } catch (error) {
@@ -527,7 +658,10 @@
         showStatus(`Could not stop input: ${error.message}`, "error");
       }
     });
-    document.querySelector("#refresh").addEventListener("click", loadRecordings);
+    document.querySelector("#refresh").addEventListener("click", () => loadRecordings(true));
+    document.querySelector("#close-transcription").addEventListener("click", () => {
+      transcriptionDialog.close();
+    });
     dayInput.addEventListener("input", () => dayInput.setCustomValidity(""));
     dayInput.addEventListener("change", () => {
       if (dayInput.value && !isValidDay(dayInput.value)) {
@@ -535,7 +669,7 @@
         dayInput.reportValidity();
         return;
       }
-      renderRecordings();
+      loadRecordings(true);
     });
     document.querySelector("#choose-day").addEventListener("click", () => {
       dayPicker.value = isValidDay(dayInput.value) ? dayInput.value : "";
@@ -549,18 +683,18 @@
     dayPicker.addEventListener("change", () => {
       dayInput.value = dayPicker.value;
       dayInput.setCustomValidity("");
-      renderRecordings();
+      loadRecordings(true);
     });
     document.querySelector("#clear-day").addEventListener("click", () => {
       dayInput.value = "";
       dayPicker.value = "";
-      renderRecordings();
+      loadRecordings(true);
     });
 
     loadDevices().catch((error) => {
       showStatus(`Could not list audio inputs: ${error.message}`, "error");
     });
-    loadRecordings();
+    loadRecordings(true);
     loadStorage();
     updateStatus();
     window.setInterval(() => {

@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
+transcription = ["faster-whisper>=1.2.1,<2", "av==14.2.0"]
 
 [tool.setuptools.packages.find]
 include = ["vhf_history*"]

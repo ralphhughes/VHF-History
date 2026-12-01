@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 import sounddevice as sd
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -18,6 +19,7 @@ from vhf_history.recorder import (
     list_recordings,
     storage_status,
 )
+from vhf_history.transcription import TranscriptionManager
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RECORDINGS_DIR = Path(
@@ -29,14 +31,25 @@ recorder = AudioRecorder(RECORDINGS_DIR)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    transcription = TranscriptionManager(
+        RECORDINGS_DIR,
+        BASE_DIR / "keywords.ini",
+        BASE_DIR,
+        model_name=os.environ.get("VHF_WHISPER_MODEL", "base.en"),
+    )
+    transcription.recover_interrupted_jobs()
+    app.state.transcription = transcription
     try:
         recorder.start()
     except Exception as exc:
         app.state.startup_error = str(exc)
     else:
         app.state.startup_error = None
-    yield
-    recorder.stop()
+    try:
+        yield
+    finally:
+        transcription.shutdown()
+        recorder.stop()
 
 
 app = FastAPI(title="VHF History", lifespan=lifespan)
@@ -99,8 +112,22 @@ def stop_capture() -> dict[str, object]:
 
 
 @app.get("/api/recordings")
-def get_recordings() -> list[dict[str, object]]:
-    return list_recordings(RECORDINGS_DIR)
+def get_recordings(
+    start: datetime | None = None,
+    end: datetime | None = None,
+    limit: int = Query(default=26, ge=1, le=26),
+) -> list[dict[str, object]]:
+    if start is not None and start.tzinfo is None:
+        raise HTTPException(status_code=400, detail="Start time must include a timezone")
+    if end is not None and end.tzinfo is None:
+        raise HTTPException(status_code=400, detail="End time must include a timezone")
+    if start is not None and end is not None and start >= end:
+        raise HTTPException(status_code=400, detail="Start time must precede end time")
+
+    recordings = list_recordings(RECORDINGS_DIR, start=start, end=end, limit=limit)
+    for recording in recordings:
+        recording.update(app.state.transcription.list_status(str(recording["id"])))
+    return recordings
 
 
 @app.get("/api/storage")
@@ -116,6 +143,29 @@ def get_recording(recording_id: str) -> FileResponse:
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Recording not found")
     return FileResponse(path, media_type="audio/wav", filename=recording_id)
+
+
+@app.post("/api/recordings/{recording_id}/transcription", status_code=202)
+def request_transcription(recording_id: str) -> dict[str, object]:
+    try:
+        return app.state.transcription.request(recording_id)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail="Recording not found") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/recordings/{recording_id}/transcription")
+def get_transcription(recording_id: str) -> dict[str, object]:
+    if (
+        not RECORDING_NAME.fullmatch(recording_id)
+        or not (RECORDINGS_DIR / recording_id).is_file()
+    ):
+        raise HTTPException(status_code=404, detail="Recording not found")
+    transcription = app.state.transcription.get_state(recording_id)
+    if transcription.get("status") != "completed":
+        raise HTTPException(status_code=409, detail="Transcription is not complete")
+    return transcription
 
 
 @app.delete("/api/recordings/{recording_id}", status_code=204)

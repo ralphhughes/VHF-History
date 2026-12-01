@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import shutil
@@ -25,7 +26,10 @@ RECORDING_NAME = re.compile(
     r"(?P<timestamp>\d{8}T\d{12}Z)_ch(?P<channel>0|16|31)_(?P<id>[0-9a-f]{8})\.wav"
 )
 WAVEFORM_POINTS = 64
-_waveform_cache: dict[Path, tuple[int, int, float, list[int]]] = {}
+_waveform_cache: dict[
+    Path, tuple[int, int, float | None, list[int], str | None]
+] = {}
+LOGGER = logging.getLogger(__name__)
 
 
 class VoiceDetector(Protocol):
@@ -302,59 +306,109 @@ def delete_recording_file(recordings_dir: Path, recording_id: str) -> bool:
         path.unlink()
     except FileNotFoundError:
         return False
+    try:
+        path.with_suffix(".transcription.json").unlink()
+    except FileNotFoundError:
+        pass
     _waveform_cache.pop(path, None)
     return True
 
 
-def list_recordings(recordings_dir: Path) -> list[dict[str, object]]:
+def list_recordings(
+    recordings_dir: Path,
+    *,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    limit: int = 26,
+) -> list[dict[str, object]]:
+    if limit < 1:
+        raise ValueError("Recording list limit must be positive")
+    if start is not None and start.tzinfo is None:
+        raise ValueError("Recording list start must include a timezone")
+    if end is not None and end.tzinfo is None:
+        raise ValueError("Recording list end must include a timezone")
+    start_utc = start.astimezone(timezone.utc) if start is not None else None
+    end_utc = end.astimezone(timezone.utc) if end is not None else None
+    if start_utc is not None and end_utc is not None and start_utc >= end_utc:
+        raise ValueError("Recording list start must precede end")
+
     recordings = []
-    found_paths: set[Path] = set()
-    for path in recordings_dir.glob("*.wav"):
+    visible_paths: set[Path] = set()
+    for path in sorted(
+        recordings_dir.glob("*.wav"),
+        key=lambda candidate: candidate.name,
+        reverse=True,
+    ):
         match = RECORDING_NAME.fullmatch(path.name)
         if match is None:
+            continue
+        started = datetime.strptime(
+            match.group("timestamp"), "%Y%m%dT%H%M%S%fZ"
+        ).replace(tzinfo=timezone.utc)
+        if start_utc is not None and started < start_utc:
+            break
+        if end_utc is not None and started >= end_utc:
             continue
         try:
             metadata = path.stat()
         except FileNotFoundError:
+            visible_paths.discard(path)
             continue
-        found_paths.add(path)
+        if not path.is_file():
+            continue
+        visible_paths.add(path)
+
         cached = _waveform_cache.get(path)
         if cached and (cached[0], cached[1]) == (metadata.st_mtime_ns, metadata.st_size):
-            duration, peaks = cached[2], cached[3]
+            duration, peaks, waveform_error = cached[2], cached[3], cached[4]
         else:
             try:
                 with wave.open(str(path), "rb") as audio:
                     frame_count = audio.getnframes()
-                    duration = round(frame_count / audio.getframerate(), 1)
+                    frame_rate = audio.getframerate()
+                    if (
+                        audio.getnchannels() != 1
+                        or audio.getsampwidth() != 2
+                        or frame_rate <= 0
+                    ):
+                        raise wave.Error("Unexpected WAV format")
+                    duration = round(frame_count / frame_rate, 1)
                     peaks = waveform_peaks(audio.readframes(frame_count))
             except FileNotFoundError:
-                found_paths.discard(path)
+                visible_paths.discard(path)
                 continue
+            except (EOFError, wave.Error, OSError, ValueError) as exc:
+                duration = None
+                peaks = []
+                waveform_error = type(exc).__name__
+                LOGGER.warning("Unreadable recording %s: %s", path.name, waveform_error)
+            else:
+                waveform_error = None
             _waveform_cache[path] = (
                 metadata.st_mtime_ns,
                 metadata.st_size,
                 duration,
                 peaks,
+                waveform_error,
             )
-        started = datetime.strptime(
-            match.group("timestamp"), "%Y%m%dT%H%M%S%fZ"
-        ).replace(tzinfo=timezone.utc)
-        recordings.append(
-            {
-                "id": path.name,
-                "started_at": started.isoformat(),
-                "channel": match.group("channel"),
-                "duration_seconds": duration,
-                "waveform": peaks,
-            }
-        )
-    for stale_path in _waveform_cache.keys() - found_paths:
-        del _waveform_cache[stale_path]
-    return sorted(
-        recordings,
-        key=lambda recording: str(recording["started_at"]),
-        reverse=True,
-    )
+
+        recording: dict[str, object] = {
+            "id": path.name,
+            "started_at": started.isoformat(),
+            "channel": match.group("channel"),
+            "duration_seconds": duration,
+            "waveform": peaks,
+        }
+        if waveform_error is not None:
+            recording["waveform_error"] = f"Unreadable WAV ({waveform_error})"
+        recordings.append(recording)
+        if len(recordings) >= limit:
+            break
+
+    for cached_path in _waveform_cache.keys() - visible_paths:
+        del _waveform_cache[cached_path]
+
+    return recordings
 
 
 def storage_status(recordings_dir: Path) -> dict[str, int]:

@@ -18,7 +18,7 @@ package manager, then install the project with `uv`:
 
 ```sh
 sudo apt install libportaudio2
-uv sync --extra dev
+uv sync --extra dev --extra transcription
 uv run uvicorn vhf_history.app:app --host 0.0.0.0 --port 8000
 ```
 
@@ -30,10 +30,12 @@ From Windows PowerShell in this project directory, run:
 .\deploy.ps1
 ```
 
-The script copies only the application files (not local recordings or virtual
-environments) to `/home/ralph/vhf-history` on `ralph@rpi-robot3`, installs
-`libportaudio2` and `python3-venv`, creates the project virtual environment,
-and installs the Python dependencies. It installs and enables the
+The script copies the application and `keywords.ini` (not local recordings or
+virtual environments) to `/home/ralph/vhf-history` on `ralph@rpi-robot3`,
+installs `libportaudio2` and `python3-venv`, creates the project virtual
+environment, and installs the Python dependencies, including the optional
+transcription runtime. The Whisper model downloads only when a user starts the
+first transcription. It installs and enables the
 `vhf-history` systemd service so the app starts now and after reboot. `sudo`
 may prompt for the Pi user's password. Override the host with
 `.\deploy.ps1 -SshTarget ralph@another-host`.
@@ -54,6 +56,21 @@ particular day. Recorder controls and disk details are grouped in the collapsed
 
 The interface has no login or encryption. Keep it on a trusted local network
 and do not expose port 8000 through a public address or tunnel.
+
+## Manual transcription
+
+Press **Transcribe** on an individual recording to start Whisper. Clips are
+never transcribed automatically. A single job runs at a time in a separate,
+low-priority CPU process; the first job may download the `base.en` model and
+can take several minutes on a Raspberry Pi Zero 2 W. Transcription competes
+with recording for limited CPU and memory, so check the input status afterward.
+The model can be changed with `VHF_WHISPER_MODEL`; the default is `base.en`.
+
+Completed jobs expose the full transcript and any matched phrases through
+**Info**. Phrase matching uses the newline-separated entries in `keywords.ini`
+and is case-insensitive and accent-insensitive. Results are saved beside each
+WAV as a `.transcription.json` file and are removed when the recording is
+deleted. Failed jobs can be retried manually.
 
 Recordings are stored under `recordings/` by default. Set
 `VHF_RECORDINGS_DIR` to use another directory. Clips are mono, 16 kHz WAV;

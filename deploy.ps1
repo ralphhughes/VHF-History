@@ -12,6 +12,7 @@ $scp = (Get-Command scp -ErrorAction Stop).Source
 $requiredPaths = @(
     "pyproject.toml",
     "README.md",
+    "keywords.ini",
     "vhf_history",
     "web",
     "deploy\vhf-history.service"
@@ -26,6 +27,7 @@ $remoteDestination = "{0}:{1}/" -f $SshTarget, $remoteDirectory
 $sources = @(
     (Join-Path $projectRoot "pyproject.toml"),
     (Join-Path $projectRoot "README.md"),
+    (Join-Path $projectRoot "keywords.ini"),
     (Join-Path $projectRoot "vhf_history"),
     (Join-Path $projectRoot "web"),
     (Join-Path $projectRoot "deploy\vhf-history.service")
@@ -49,7 +51,7 @@ cd '$remoteDirectory'
 sudo apt-get update
 sudo apt-get install -y libportaudio2 python3-venv
 python3 -m venv .venv
-.venv/bin/python -m pip install .
+.venv/bin/python -m pip install '.[transcription]'
 sudo install -o root -g root -m 0644 '$remoteDirectory/vhf-history.service' /etc/systemd/system/vhf-history.service
 sudo systemctl daemon-reload
 sudo systemctl enable vhf-history.service
