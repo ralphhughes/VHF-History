@@ -18,14 +18,35 @@ from vhf_history.recorder import RECORDING_NAME
 
 LOGGER = logging.getLogger(__name__)
 TRANSCRIPTION_SUFFIX = ".transcription.json"
-PHRASE_MATCH_VERSION = 1
+# Bump when normalisation changes so saved transcripts are re-matched on next read.
+PHRASE_MATCH_VERSION = 2
+DEFAULT_TIMEOUT_SECONDS = 600.0
+PROMPT_PREFIX = "UK maritime VHF radio traffic. "
+PROMPT_MAX_CHARS = 800
 _NON_WORD = re.compile(r"[^\w]+", re.UNICODE)
 _WORD_PAIR_ALIASES = {
     ("coast", "guard"): "coastguard",
     ("life", "boat"): "lifeboat",
     ("may", "day"): "mayday",
     ("pan", "pan"): "panpan",
+    ("thirty", "one"): "31",
 }
+# Whisper may write channel numbers as digits or words; compare them as digits.
+_NUMBER_ALIASES = {"zero": "0", "sixteen": "16"}
+
+
+def _merge_spelled_letters(tokens: list[str]) -> list[str]:
+    """Join runs of single letters, so "I.L.B." and "I L B" both become "ilb"."""
+    merged: list[str] = []
+    previous_was_letter = False
+    for token in tokens:
+        is_letter = len(token) == 1 and token.isalpha()
+        if is_letter and previous_was_letter:
+            merged[-1] += token
+        else:
+            merged.append(token)
+        previous_was_letter = is_letter
+    return merged
 
 
 def _normalize_phrase(value: str) -> str:
@@ -34,7 +55,12 @@ def _normalize_phrase(value: str) -> str:
         for character in unicodedata.normalize("NFKD", value)
         if not unicodedata.combining(character)
     )
-    tokens = _NON_WORD.sub(" ", without_accents.casefold()).split()
+    tokens = _merge_spelled_letters(
+        [
+            _NUMBER_ALIASES.get(token, token)
+            for token in _NON_WORD.sub(" ", without_accents.casefold()).split()
+        ]
+    )
     normalized_tokens = []
     index = 0
     while index < len(tokens):
@@ -68,7 +94,14 @@ def detect_phrases(text: str, phrases: list[str]) -> list[str]:
     ]
 
 
-def _transcribe_file(audio_path: Path, model_name: str) -> str:
+def build_prompt(phrases: list[str]) -> str:
+    """Prime Whisper with the phrases we care about so it spells them as expected."""
+    return (PROMPT_PREFIX + ", ".join(phrases))[:PROMPT_MAX_CHARS]
+
+
+def _transcribe_file(
+    audio_path: Path, model_name: str, keywords_path: Path | None = None
+) -> str:
     try:
         from faster_whisper import WhisperModel
     except ImportError as exc:
@@ -86,10 +119,21 @@ def _transcribe_file(audio_path: Path, model_name: str) -> str:
         cpu_threads=1,
         num_workers=1,
     )
+    prompt = None
+    if keywords_path is not None:
+        try:
+            prompt = build_prompt(load_keywords(keywords_path))
+        except OSError:
+            LOGGER.warning("Could not read %s for the Whisper prompt", keywords_path)
     segments, _ = model.transcribe(
         str(audio_path),
         language="en",
         beam_size=1,
+        # Skip silence/noise (where Whisper invents text) and stop one bad
+        # segment from steering the rest of the clip.
+        vad_filter=True,
+        condition_on_previous_text=False,
+        initial_prompt=prompt,
     )
     return " ".join(segment.text.strip() for segment in segments if segment.text.strip())
 
@@ -99,12 +143,15 @@ def _run_cli() -> int:
     parser.add_argument("--run-model", action="store_true")
     parser.add_argument("--audio", type=Path)
     parser.add_argument("--model")
+    parser.add_argument("--keywords", type=Path)
     arguments = parser.parse_args()
     if not arguments.run_model or arguments.audio is None or arguments.model is None:
         parser.error("--run-model requires --audio and --model")
 
     try:
-        text = _transcribe_file(arguments.audio, arguments.model)
+        text = _transcribe_file(
+            arguments.audio, arguments.model, arguments.keywords
+        )
     except Exception:
         logging.basicConfig(level=logging.INFO)
         LOGGER.exception("Whisper transcription failed")
@@ -121,7 +168,9 @@ class TranscriptionManager:
         project_dir: Path,
         model_name: str = "base.en",
         transcriber: Callable[[Path, str], str] | None = None,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
+        self.timeout_seconds = timeout_seconds
         self.recordings_dir = recordings_dir
         self.keywords_path = keywords_path
         self.project_dir = project_dir
@@ -304,31 +353,41 @@ class TranscriptionManager:
                 "CT2_INTRA_THREADS": "1",
             }
         )
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "vhf_history.transcription",
-                "--run-model",
-                "--audio",
-                str(audio_path),
-                "--model",
-                model_name,
-            ],
-            cwd=self.project_dir,
-            env=environment,
-            capture_output=True,
-            check=False,
-            text=True,
-        )
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "vhf_history.transcription",
+                    "--run-model",
+                    "--audio",
+                    str(audio_path),
+                    "--model",
+                    model_name,
+                    "--keywords",
+                    str(self.keywords_path),
+                ],
+                cwd=self.project_dir,
+                env=environment,
+                capture_output=True,
+                check=False,
+                text=True,
+                timeout=self.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Whisper did not finish within {self.timeout_seconds:g} seconds "
+                "and was stopped. Retry it manually."
+            ) from exc
         if result.returncode:
             details = result.stderr.strip()[-2000:]
             raise RuntimeError(
                 details or f"Whisper exited with status {result.returncode}"
             )
         try:
-            output = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
+            # Libraries may print noise first; our JSON is always the last line.
+            output = json.loads(result.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError) as exc:
             raise RuntimeError("Whisper returned invalid output") from exc
         text = output.get("text") if isinstance(output, dict) else None
         if not isinstance(text, str):

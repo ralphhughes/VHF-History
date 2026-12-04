@@ -31,7 +31,7 @@ From Windows PowerShell in this project directory, run:
 ```
 
 The script copies the application and `keywords.ini` (not local recordings or
-virtual environments) to `/home/ralph/vhf-history` on `ralph@rpi-robot3`,
+virtual environments) to `/home/ralph/vhf-history` on the Pi (default `ralph@rpi-server4`),
 installs `libportaudio2` and `python3-venv`, creates the project virtual
 environment, and installs the Python dependencies, including the optional
 transcription runtime. The Whisper model downloads only when a user starts the
@@ -45,7 +45,7 @@ the USB soundcard input in the interface and press **Use input** if the default
 input did not start. **Stop input** halts capture without stopping the web app;
 the page displays whether capture is active, stopped, or reporting a warning,
 shows recording and partition disk usage, and refreshes the recording list every
-five seconds. The history table uses `YYYY-MM-DD` dates and displays at most the
+five seconds. If no audio arrives from the soundcard for 10 seconds (for example it was unplugged) the status line shows a warning. A clip that cannot be saved (for example a full disk) is reported as a warning but does not stop recording. The history table uses `YYYY-MM-DD` dates and displays at most the
 newest 25 matches; use the day filter to narrow older results. Clicking **Play**
 opens full-width playback controls beneath that recording. The disk bar
 distinguishes recordings, other data and free space. The table shows each clip's
@@ -62,9 +62,13 @@ and do not expose port 8000 through a public address or tunnel.
 Press **Transcribe** on an individual recording to start Whisper. Clips are
 never transcribed automatically. A single job runs at a time in a separate,
 low-priority CPU process; the first job may download the `base.en` model and
-can take several minutes on a Raspberry Pi Zero 2 W. Transcription competes
+can take several minutes on a Raspberry Pi 4. Transcription competes
 with recording for limited CPU and memory, so check the input status afterward.
 The model can be changed with `VHF_WHISPER_MODEL`; the default is `base.en`.
+A job that runs longer than `VHF_WHISPER_TIMEOUT` seconds (default 600) is stopped and
+marked failed so it cannot block the queue. Whisper skips silent stretches and is
+primed with the phrases in `keywords.ini`; spoken numbers ("channel zero") and
+spelled initials ("I.L.B.") match their digit/letter forms.
 
 Completed jobs expose the full transcript and any matched phrases through
 **Info**. Phrase matching uses the newline-separated entries in `keywords.ini`

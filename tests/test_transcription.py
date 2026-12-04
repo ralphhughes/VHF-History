@@ -87,7 +87,7 @@ def test_completed_transcription_recomputes_outdated_phrase_tags() -> None:
             manager.shutdown()
 
         assert state["detected_phrases"] == ["Holyhead Coastguard"]
-        assert state["phrase_match_version"] == 1
+        assert state["phrase_match_version"] == 2
 
 
 def test_transcription_failure_is_persisted_for_manual_retry() -> None:

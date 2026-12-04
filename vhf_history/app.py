@@ -36,6 +36,7 @@ async def lifespan(app: FastAPI):
         BASE_DIR / "keywords.ini",
         BASE_DIR,
         model_name=os.environ.get("VHF_WHISPER_MODEL", "base.en"),
+        timeout_seconds=float(os.environ.get("VHF_WHISPER_TIMEOUT", "600")),
     )
     transcription.recover_interrupted_jobs()
     app.state.transcription = transcription

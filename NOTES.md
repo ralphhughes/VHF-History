@@ -18,5 +18,5 @@ CH64    Snaefell aerial
 
 ---
 Belfast CG
-Routine A - 08:10 & 20:21
+Routine A - 08:10 & 20:10
 Routine B - 02:10, 05:10, 11:10, 14:10, 17:10 & 23:10

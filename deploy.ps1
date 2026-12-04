@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SshTarget = "ralph@rpi-robot3"
+    [string]$SshTarget = $(if ($env:VHF_SSH_TARGET) { $env:VHF_SSH_TARGET } else { "ralph@rpi-server4" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -97,4 +97,4 @@ else {
     Write-Warning "The web app is running, but audio capture is not. Check the selected input in the web interface. $reason"
 }
 
-Write-Host "Open http://rpi-robot3:8000/ on your LAN."
+Write-Host "Open http://${healthHost}:8000/ on your LAN."

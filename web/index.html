@@ -266,13 +266,18 @@
           const inputName = state.device_id === null
             ? "default input"
             : `input device ${state.device_id}`;
-          const message = `Input active: ${inputName}, channel ${state.channel}`;
+          let message = `Input active: ${inputName}, channel ${state.channel}`;
+          if (warnings.length) {
+            message += ` · Warning since start: ${warnings.join("; ")}. Some audio may have been lost.`;
+          }
+          if (state.audio_stalled) {
+            message += " · No audio received from the input for over 10 seconds. Check the soundcard connection, then press Use input.";
+          }
+          const hasWarning = warnings.length > 0 || state.audio_stalled;
           showStatus(
-            warnings.length
-              ? `${message} · Warning since start: ${warnings.join("; ")}. Some audio may have been lost.`
-              : message,
-            warnings.length ? "warning" : "running",
-            `Input active · channel ${state.channel}${warnings.length ? " · Warning" : ""}`
+            message,
+            hasWarning ? "warning" : "running",
+            `Input active · channel ${state.channel}${state.audio_stalled ? " · No audio" : warnings.length ? " · Warning" : ""}`
           );
         } else if (warnings.length) {
           showStatus(

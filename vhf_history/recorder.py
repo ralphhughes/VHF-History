@@ -6,6 +6,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 import wave
 from array import array
 from collections import deque
@@ -26,9 +27,14 @@ RECORDING_NAME = re.compile(
     r"(?P<timestamp>\d{8}T\d{12}Z)_ch(?P<channel>0|16|31)_(?P<id>[0-9a-f]{8})\.wav"
 )
 WAVEFORM_POINTS = 64
+WAVEFORM_CACHE_LIMIT = 512
+# No audio callback for this long means the input device has stalled or vanished.
+AUDIO_STALL_SECONDS = 10.0
+# Request threads share this cache, so every access must hold the lock.
 _waveform_cache: dict[
     Path, tuple[int, int, float | None, list[int], str | None]
 ] = {}
+_waveform_cache_lock = threading.Lock()
 LOGGER = logging.getLogger(__name__)
 
 
@@ -137,7 +143,10 @@ class AudioRecorder:
         self._error: str | None = None
         self._device_id: int | None = None
         self._dropped_frames = 0
+        self._last_audio_at: float | None = None
         self._state_lock = threading.Lock()
+        # Serialises start()/stop() so overlapping requests cannot leak streams or workers.
+        self._control_lock = threading.RLock()
 
     def set_channel(self, channel: str) -> None:
         if channel not in CHANNELS:
@@ -151,15 +160,25 @@ class AudioRecorder:
 
     def status(self) -> dict[str, object]:
         with self._state_lock:
+            stalled = (
+                self._running
+                and self._last_audio_at is not None
+                and time.monotonic() - self._last_audio_at > AUDIO_STALL_SECONDS
+            )
             return {
                 "running": self._running,
                 "error": self._error,
                 "device_id": self._device_id,
                 "dropped_frames": self._dropped_frames,
+                "audio_stalled": stalled,
                 "channel": self.get_channel(),
             }
 
     def start(self, device_id: int | None = None) -> None:
+        with self._control_lock:
+            self._start_locked(device_id)
+
+    def _start_locked(self, device_id: int | None) -> None:
         self.stop()
         import sounddevice as sd
         import webrtcvad
@@ -167,7 +186,7 @@ class AudioRecorder:
         self._stop_event.clear()
         self._queue = queue.Queue(maxsize=200)
         detector = webrtcvad.Vad(3)
-        segmenter = SpeechSegmenter(detector, self._save_segment, self.get_channel)
+        segmenter = SpeechSegmenter(detector, self._store_segment, self.get_channel)
 
         def process_audio() -> None:
             pending = bytearray()
@@ -194,8 +213,9 @@ class AudioRecorder:
         def audio_callback(indata, frames, time_info, status) -> None:
             if self._stop_event.is_set():
                 return
-            if status:
-                with self._state_lock:
+            with self._state_lock:
+                self._last_audio_at = time.monotonic()
+                if status:
                     self._error = str(status)
             try:
                 self._queue.put_nowait(bytes(indata))
@@ -203,6 +223,8 @@ class AudioRecorder:
                 with self._state_lock:
                     self._dropped_frames += 1
 
+        with self._state_lock:
+            self._last_audio_at = time.monotonic()
         self._worker = threading.Thread(target=process_audio, daemon=True)
         self._worker.start()
         try:
@@ -238,18 +260,28 @@ class AudioRecorder:
             self._dropped_frames = 0
 
     def stop(self) -> None:
-        stream = self._stream
-        self._stream = None
-        if stream is not None:
-            stream.stop()
-            stream.close()
-        worker = self._worker
-        if worker is not None:
-            self._stop_event.set()
-            worker.join()
-            self._worker = None
-        with self._state_lock:
-            self._running = False
+        with self._control_lock:
+            stream = self._stream
+            self._stream = None
+            if stream is not None:
+                stream.stop()
+                stream.close()
+            worker = self._worker
+            if worker is not None:
+                self._stop_event.set()
+                worker.join()
+                self._worker = None
+            with self._state_lock:
+                self._running = False
+
+    def _store_segment(self, started_at: datetime, channel: str, pcm: bytes) -> None:
+        # A failed save (full disk, I/O error) loses that clip but must not end capture.
+        try:
+            self._save_segment(started_at, channel, pcm)
+        except Exception as exc:
+            LOGGER.exception("Could not save recording")
+            with self._state_lock:
+                self._error = f"Could not save recording: {exc}"
 
     def _save_segment(self, started_at: datetime, channel: str, pcm: bytes) -> None:
         import numpy as np
@@ -310,7 +342,8 @@ def delete_recording_file(recordings_dir: Path, recording_id: str) -> bool:
         path.with_suffix(".transcription.json").unlink()
     except FileNotFoundError:
         pass
-    _waveform_cache.pop(path, None)
+    with _waveform_cache_lock:
+        _waveform_cache.pop(path, None)
     return True
 
 
@@ -333,7 +366,6 @@ def list_recordings(
         raise ValueError("Recording list start must precede end")
 
     recordings = []
-    visible_paths: set[Path] = set()
     for path in sorted(
         recordings_dir.glob("*.wav"),
         key=lambda candidate: candidate.name,
@@ -352,13 +384,12 @@ def list_recordings(
         try:
             metadata = path.stat()
         except FileNotFoundError:
-            visible_paths.discard(path)
             continue
         if not path.is_file():
             continue
-        visible_paths.add(path)
 
-        cached = _waveform_cache.get(path)
+        with _waveform_cache_lock:
+            cached = _waveform_cache.get(path)
         if cached and (cached[0], cached[1]) == (metadata.st_mtime_ns, metadata.st_size):
             duration, peaks, waveform_error = cached[2], cached[3], cached[4]
         else:
@@ -375,7 +406,6 @@ def list_recordings(
                     duration = round(frame_count / frame_rate, 1)
                     peaks = waveform_peaks(audio.readframes(frame_count))
             except FileNotFoundError:
-                visible_paths.discard(path)
                 continue
             except (EOFError, wave.Error, OSError, ValueError) as exc:
                 duration = None
@@ -384,13 +414,16 @@ def list_recordings(
                 LOGGER.warning("Unreadable recording %s: %s", path.name, waveform_error)
             else:
                 waveform_error = None
-            _waveform_cache[path] = (
-                metadata.st_mtime_ns,
-                metadata.st_size,
-                duration,
-                peaks,
-                waveform_error,
-            )
+            with _waveform_cache_lock:
+                _waveform_cache[path] = (
+                    metadata.st_mtime_ns,
+                    metadata.st_size,
+                    duration,
+                    peaks,
+                    waveform_error,
+                )
+                while len(_waveform_cache) > WAVEFORM_CACHE_LIMIT:
+                    del _waveform_cache[next(iter(_waveform_cache))]
 
         recording: dict[str, object] = {
             "id": path.name,
@@ -404,9 +437,6 @@ def list_recordings(
         recordings.append(recording)
         if len(recordings) >= limit:
             break
-
-    for cached_path in _waveform_cache.keys() - visible_paths:
-        del _waveform_cache[cached_path]
 
     return recordings
 
