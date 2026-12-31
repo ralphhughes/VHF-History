@@ -13,6 +13,8 @@ dependencies = [
     "sounddevice>=0.5,<1",
     "numpy>=1.26,<3",
     "webrtcvad-wheels>=2.0.14,<3",
+    "python-dotenv>=1,<2",
+    "itsdangerous>=2,<3",
 ]
 
 [project.optional-dependencies]
