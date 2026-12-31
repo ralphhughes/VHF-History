@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$SshTarget = $(if ($env:VHF_SSH_TARGET) { $env:VHF_SSH_TARGET } else { "ralph@rpi-server4" })
+    [Parameter(Mandatory = $true)]
+    [string]$SshTarget
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,6 +33,10 @@ $sources = @(
     (Join-Path $projectRoot "web"),
     (Join-Path $projectRoot "deploy\vhf-history.service")
 )
+$localEnv = Join-Path $projectRoot ".env"
+if (Test-Path -LiteralPath $localEnv) {
+    $sources += $localEnv
+}
 
 Write-Host "Preparing $SshTarget`:$remoteDirectory"
 & $ssh -o BatchMode=yes $SshTarget "mkdir -p '$remoteDirectory'"
@@ -68,11 +73,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $healthHost = $SshTarget.Substring($SshTarget.LastIndexOf("@") + 1)
-$healthUrl = "http://${healthHost}:8000/api/status"
-$status = $null
-for ($attempt = 0; $attempt -lt 10 -and $null -eq $status; $attempt++) {
+$healthUrl = "http://${healthHost}:8000/login"
+$loginPage = $null
+for ($attempt = 0; $attempt -lt 10 -and $null -eq $loginPage; $attempt++) {
     try {
-        $status = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 5
+        $loginPage = Invoke-WebRequest -Uri $healthUrl -TimeoutSec 5
     }
     catch {
         if ($attempt -lt 9) {
@@ -81,20 +86,11 @@ for ($attempt = 0; $attempt -lt 10 -and $null -eq $status; $attempt++) {
     }
 }
 
-if ($null -eq $status) {
-    Write-Warning "Service is active, but its web status endpoint did not respond at $healthUrl."
+if ($null -eq $loginPage) {
+    Write-Warning "Service is active, but its login page did not respond at $healthUrl."
     exit 1
 }
 
-if ($status.running) {
-    Write-Host "Audio capture is running on channel $($status.channel)."
-}
-else {
-    $reason = $status.error
-    if (-not $reason) {
-        $reason = $status.startup_error
-    }
-    Write-Warning "The web app is running, but audio capture is not. Check the selected input in the web interface. $reason"
-}
+Write-Host "Login page is responding at $healthUrl."
 
 Write-Host "Open http://${healthHost}:8000/ on your LAN."
