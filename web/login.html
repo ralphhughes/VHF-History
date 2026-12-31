@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101923">
+  <title>VHF History login</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.5 system-ui, sans-serif;
+      background: #101923;
+      color: #e8eef3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      margin: 0;
+      padding: 1rem;
+    }
+    form {
+      width: min(24rem, 100%);
+      padding: 1.25rem;
+      border: 1px solid #344655;
+      border-radius: .75rem;
+      background: #16222e;
+    }
+    h1 { margin: 0 0 1rem; font-size: 1.5rem; }
+    label { display: block; margin-top: .75rem; }
+    input, button {
+      width: 100%;
+      max-width: 100%;
+      min-height: 44px;
+      margin-top: .35rem;
+      padding: .55rem .75rem;
+      border: 1px solid #536576;
+      border-radius: .5rem;
+      color: inherit;
+      background: #1b2a38;
+      font: inherit;
+    }
+    button { margin-top: 1rem; cursor: pointer; }
+    .error { min-height: 1.5rem; margin: .75rem 0 0; color: #ffb1a8; }
+  </style>
+</head>
+<body>
+  <form id="login-form">
+    <h1>VHF History</h1>
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" required autofocus>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password"
+      autocomplete="current-password" required>
+    <button type="submit">Login</button>
+    <p id="error" class="error" role="alert"></p>
+  </form>
+  <script>
+    document.querySelector("#login-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const error = document.querySelector("#error");
+      error.textContent = "";
+      const form = new FormData(event.currentTarget);
+      try {
+        const response = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: form.get("username"),
+            password: form.get("password")
+          })
+        });
+        if (!response.ok) {
+          const details = await response.json().catch(() => ({}));
+          throw new Error(details.detail || "Login failed");
+        }
+        window.location.assign("/");
+      } catch (failure) {
+        error.textContent = failure.message;
+      }
+    });
+  </script>
+</body>
+</html>

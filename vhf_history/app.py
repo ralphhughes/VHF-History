@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import hmac
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
 import sounddevice as sd
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.responses import JSONResponse, RedirectResponse
 
+from vhf_history.auth import AuthConfig, verify_password
+from vhf_history.config import configured_channel_devices, load_project_env
 from vhf_history.recorder import (
-    CHANNELS,
     AudioRecorder,
     RECORDING_NAME,
     delete_recording_file,
@@ -22,15 +27,53 @@ from vhf_history.recorder import (
 from vhf_history.transcription import TranscriptionManager
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_project_env(BASE_DIR)
 RECORDINGS_DIR = Path(
     os.environ.get("VHF_RECORDINGS_DIR", str(BASE_DIR / "recordings"))
 ).expanduser()
 WEB_DIR = BASE_DIR / "web"
-recorder = AudioRecorder(RECORDINGS_DIR)
+try:
+    auth_config = AuthConfig.from_environment(os.environ)
+except ValueError:
+    auth_config = None
+
+channel_devices = configured_channel_devices()
+recorders = {
+    channel: AudioRecorder(RECORDINGS_DIR, channel)
+    for channel in channel_devices
+}
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class AuthenticationMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        public_paths = {"/login", "/api/login", "/api/logout"}
+        if (
+            request.url.path in public_paths
+            or request.url.path.startswith("/static/")
+        ):
+            return await call_next(request)
+        if request.session.get("authenticated"):
+            return await call_next(request)
+        if request.url.path.startswith("/api/"):
+            return JSONResponse(
+                {"detail": "Login required"},
+                status_code=401,
+            )
+        return RedirectResponse("/login", status_code=303)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if auth_config is None:
+        raise RuntimeError(
+            "Authentication is not configured. Copy .env.example to .env "
+            "and set VHF_USERNAME, VHF_PASSWORD_HASH, and VHF_SESSION_SECRET."
+        )
     transcription = TranscriptionManager(
         RECORDINGS_DIR,
         BASE_DIR / "keywords.ini",
@@ -40,8 +83,10 @@ async def lifespan(app: FastAPI):
     )
     transcription.recover_interrupted_jobs()
     app.state.transcription = transcription
+    app.state.recorders = recorders
     try:
-        recorder.start()
+        for channel, recorder in recorders.items():
+            recorder.start(channel_devices[channel])
     except Exception as exc:
         app.state.startup_error = str(exc)
     else:
@@ -50,32 +95,81 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         transcription.shutdown()
-        recorder.stop()
+        for recorder in recorders.values():
+            recorder.stop()
 
 
 app = FastAPI(title="VHF History", lifespan=lifespan)
+app.add_middleware(AuthenticationMiddleware)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=auth_config.session_secret if auth_config else "not-configured",
+    session_cookie="vhf_session",
+    max_age=60 * 60 * 24 * 30,
+    same_site="lax",
+)
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
-
-
-class CaptureRequest(BaseModel):
-    device_id: int | None = None
-
-
 @app.get("/")
 def home() -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")
 
 
+@app.get("/login")
+def login_page() -> FileResponse:
+    return FileResponse(WEB_DIR / "login.html")
+
+
+@app.post("/api/login")
+def login(request: LoginRequest, http_request: Request) -> dict[str, bool]:
+    if auth_config is None or not hmac.compare_digest(
+        request.username, auth_config.username
+    ) or not verify_password(request.password, auth_config.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    http_request.session.clear()
+    http_request.session["authenticated"] = True
+    return {"authenticated": True}
+
+
+@app.post("/api/logout")
+def logout(request: Request) -> dict[str, bool]:
+    request.session.clear()
+    return {"authenticated": False}
+
+
 @app.get("/api/status")
 def get_status() -> dict[str, object]:
-    status = recorder.status()
-    status["startup_error"] = getattr(app.state, "startup_error", None)
-    return status
+    states = {
+        channel: recorder.status()
+        for channel, recorder in recorders.items()
+    }
+    return {
+        "running": all(state["running"] for state in states.values()),
+        "error": next(
+            (state["error"] for state in states.values() if state["error"]),
+            None,
+        ),
+        "dropped_frames": sum(
+            int(state["dropped_frames"]) for state in states.values()
+        ),
+        "audio_stalled": any(state["audio_stalled"] for state in states.values()),
+        "startup_error": getattr(app.state, "startup_error", None),
+        "inputs": [
+            {
+                "channel": channel,
+                "running": state["running"],
+                "device_id": state["device_id"],
+                "error": state["error"],
+                "dropped_frames": state["dropped_frames"],
+                "audio_stalled": state["audio_stalled"],
+            }
+            for channel, state in states.items()
+        ],
+    }
 
 
 @app.get("/api/channels")
 def get_channels() -> list[str]:
-    return list(CHANNELS)
+    return list(recorders)
 
 
 @app.get("/api/devices")
@@ -87,29 +181,50 @@ def get_devices() -> list[dict[str, object]]:
     ]
 
 
-@app.post("/api/channel/{channel}")
-def set_channel(channel: str) -> dict[str, str]:
-    try:
-        recorder.set_channel(channel)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"channel": recorder.get_channel()}
-
-
 @app.post("/api/capture")
-def restart_capture(request: CaptureRequest) -> dict[str, object]:
+def restart_capture() -> dict[str, object]:
     try:
-        recorder.start(request.device_id)
+        for channel, recorder in recorders.items():
+            recorder.start(channel_devices[channel])
     except Exception as exc:
+        app.state.startup_error = str(exc)
         raise HTTPException(status_code=503, detail=f"Audio capture failed: {exc}") from exc
     app.state.startup_error = None
-    return recorder.status()
+    return get_status()
+
+
+@app.post("/api/capture/{channel}")
+def restart_channel_capture(channel: str) -> dict[str, object]:
+    recorder = recorders.get(channel)
+    if recorder is None:
+        raise HTTPException(status_code=404, detail="Channel input is not configured")
+    try:
+        recorder.start(channel_devices[channel])
+    except Exception as exc:
+        app.state.startup_error = None
+        raise HTTPException(
+            status_code=503,
+            detail=f"Audio capture failed for channel {channel}: {exc}",
+        ) from exc
+    app.state.startup_error = None
+    return get_status()
 
 
 @app.delete("/api/capture")
 def stop_capture() -> dict[str, object]:
+    for recorder in recorders.values():
+        recorder.stop()
+    return get_status()
+
+
+@app.delete("/api/capture/{channel}")
+def stop_channel_capture(channel: str) -> dict[str, object]:
+    recorder = recorders.get(channel)
+    if recorder is None:
+        raise HTTPException(status_code=404, detail="Channel input is not configured")
     recorder.stop()
-    return recorder.status()
+    app.state.startup_error = None
+    return get_status()
 
 
 @app.get("/api/recordings")

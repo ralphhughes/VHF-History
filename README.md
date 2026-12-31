@@ -27,22 +27,23 @@ uv run uvicorn vhf_history.app:app --host 0.0.0.0 --port 8000
 From Windows PowerShell in this project directory, run:
 
 ```powershell
-.\deploy.ps1
+.\deploy.ps1 -SshTarget ralph@rpi-robot3
 ```
 
 The script copies the application and `keywords.ini` (not local recordings or
-virtual environments) to `/home/ralph/vhf-history` on the Pi (default `ralph@rpi-server4`),
+virtual environments) to `/home/ralph/vhf-history` on the specified Pi.
+The SSH target is mandatory so a previous host is never selected implicitly.
 installs `libportaudio2` and `python3-venv`, creates the project virtual
 environment, and installs the Python dependencies, including the optional
 transcription runtime. The Whisper model downloads only when a user starts the
 first transcription. It installs and enables the
 `vhf-history` systemd service so the app starts now and after reboot. `sudo`
-may prompt for the Pi user's password. Override the host with
-`.\deploy.ps1 -SshTarget ralph@another-host`.
+may prompt for the Pi user's password.
 
 Open `http://<device-address>:8000` from a device on your local network. Choose
-the USB soundcard input in the interface and press **Use input** if the default
-input did not start. **Stop input** halts capture without stopping the web app;
+the configured USB soundcards are started automatically. **Use input** restarts
+all configured capture devices; **Stop input** halts capture without stopping
+the web app;
 the page displays whether capture is active, stopped, or reporting a warning,
 shows recording and partition disk usage, and refreshes the recording list every
 five seconds. If no audio arrives from the soundcard for 10 seconds (for example it was unplugged) the status line shows a warning. A clip that cannot be saved (for example a full disk) is reported as a warning but does not stop recording. The history table uses `YYYY-MM-DD` dates and displays at most the
@@ -54,8 +55,33 @@ permanently removes it immediately. Use the date filter to find messages from a
 particular day. Recorder controls and disk details are grouped in the collapsed
 **Settings & status** panel, which keeps a compact capture indicator visible.
 
-The interface has no login or encryption. Keep it on a trusted local network
-and do not expose port 8000 through a public address or tunnel.
+The interface requires login using `VHF_USERNAME` and `VHF_PASSWORD_HASH`.
+Keep it on a trusted local network and do not expose port 8000 through a public
+address or tunnel.
+
+## Login and audio input configuration
+
+Copy `.env.example` to `.env`, set a username and session secret, and generate
+a password hash:
+
+```sh
+python -m vhf_history.auth
+```
+
+Paste the printed `pbkdf2_sha256...` value into `VHF_PASSWORD_HASH`. The
+browser login session lasts 30 days. Do not commit `.env`; it is ignored by
+Git.
+
+`VHF_CHANNEL_DEVICES` maps each channel to a PortAudio device ID, for example:
+
+```dotenv
+VHF_CHANNEL_DEVICES=16=0,0=2
+```
+
+The app starts one independent recorder for every configured mapping. Device
+IDs and mappings must be checked on the target Pi because they may change when
+soundcards are reconnected. The web interface no longer selects a device or
+radio channel; use the configured mappings instead.
 
 ## Manual transcription
 

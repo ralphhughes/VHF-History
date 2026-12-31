@@ -52,6 +52,24 @@
     .settings-section h2 { margin: 0 0 .5rem; }
     .settings-section p { margin: .3rem 0 .75rem; }
     .channel { display: flex; gap: .6rem; margin-top: .75rem; }
+    .input-status { display: grid; gap: .5rem; margin: .5rem 0; }
+    .input-status-row {
+      display: grid;
+      grid-template-columns: auto 1fr auto auto;
+      align-items: center;
+      gap: .5rem 1rem;
+      padding: .6rem;
+      border: 1px solid #344655;
+      border-radius: .5rem;
+    }
+    .input-status-row.warning { border-color: #80632b; }
+    .input-status-row.error { border-color: #9f5560; }
+    .input-status-detail { color: #b6c8d7; }
+    .input-status-row button { min-width: 5.5rem; }
+    @media (max-width: 620px) {
+      .input-status-row { grid-template-columns: auto 1fr; }
+      .input-status-row button { width: 100%; }
+    }
     .table-wrap { overflow-x: auto; margin-top: .5rem; }
     table { width: 100%; min-width: 760px; border-collapse: collapse; }
     th, td { padding: .65rem .5rem; border-top: 1px solid #344655; text-align: left; vertical-align: middle; }
@@ -99,6 +117,7 @@
 <body>
   <header>
     <h1>VHF History</h1>
+    <button id="logout" type="button">Logout</button>
   </header>
 
   <details class="panel settings-panel">
@@ -107,24 +126,9 @@
       <span id="settings-summary-status" class="settings-summary-status">Checking input…</span>
     </summary>
     <div id="settings-content" class="settings-content">
-      <section class="settings-section" aria-labelledby="radio-heading">
-        <h2 id="radio-heading">Radio channel</h2>
-        <p class="details">Change the radio manually, then select its channel here to label new clips.</p>
-        <div class="channel" role="group" aria-label="Select the radio's current channel">
-          <button type="button" data-channel="0" aria-pressed="false">Channel 0</button>
-          <button type="button" data-channel="16" aria-pressed="true">Channel 16</button>
-          <button type="button" data-channel="31" aria-pressed="false">Channel 31</button>
-        </div>
-      </section>
-
       <section class="settings-section" aria-labelledby="device-heading">
-        <h2 id="device-heading">Audio input</h2>
-        <div class="row">
-          <label for="device">Input device</label>
-          <select id="device" aria-label="Audio input device"></select>
-          <button id="use-device" type="button">Use input</button>
-          <button id="stop-input" type="button" disabled>Stop input</button>
-        </div>
+        <h2 id="device-heading">Configured audio inputs</h2>
+        <div id="input-status" class="input-status" aria-live="polite"></div>
         <p id="status" class="status" role="status">Checking input status…</p>
       </section>
 
@@ -180,10 +184,9 @@
     const statusLine = document.querySelector("#status");
     const settingsSummaryStatus = document.querySelector("#settings-summary-status");
     const recordingsNode = document.querySelector("#recordings");
-    const deviceSelect = document.querySelector("#device");
+    const inputStatusNode = document.querySelector("#input-status");
     const dayInput = document.querySelector("#day");
     const dayPicker = document.querySelector("#day-picker");
-    const stopInputButton = document.querySelector("#stop-input");
     const transcriptionDialog = document.querySelector("#transcription-dialog");
     const transcriptionModel = document.querySelector("#transcription-model");
     const transcriptionPhrases = document.querySelector("#transcription-phrases");
@@ -254,7 +257,6 @@
     async function updateStatus() {
       try {
         const state = await request("/api/status");
-        stopInputButton.disabled = !state.running;
         const warnings = [];
         if (state.error || state.startup_error) {
           warnings.push(state.error || state.startup_error);
@@ -262,11 +264,68 @@
         if (state.dropped_frames) {
           warnings.push(`${state.dropped_frames} queued audio blocks dropped`);
         }
+        inputStatusNode.replaceChildren();
+        for (const input of state.inputs || []) {
+          const row = document.createElement("div");
+          row.className = "input-status-row";
+          if (input.error || input.audio_stalled) row.classList.add(
+            input.error ? "error" : "warning"
+          );
+          const label = document.createElement("strong");
+          label.textContent = `Channel ${input.channel}`;
+          const details = document.createElement("span");
+          details.className = "input-status-detail";
+          details.textContent = input.error
+            ? `${input.error}`
+            : input.audio_stalled
+              ? "No audio received for over 10 seconds"
+              : input.running
+                ? `Device ${input.device_id} · running`
+                : "Stopped";
+          const restart = document.createElement("button");
+          restart.type = "button";
+          restart.textContent = "Use input";
+          restart.addEventListener("click", async () => {
+            restart.disabled = true;
+            try {
+              await request(`/api/capture/${encodeURIComponent(input.channel)}`, {
+                method: "POST"
+              });
+              await updateStatus();
+            } catch (error) {
+              showStatus(
+                `Could not restart channel ${input.channel}: ${error.message}`,
+                "error"
+              );
+              restart.disabled = false;
+            }
+          });
+          const stop = document.createElement("button");
+          stop.type = "button";
+          stop.textContent = "Stop input";
+          stop.disabled = !input.running;
+          stop.addEventListener("click", async () => {
+            stop.disabled = true;
+            try {
+              await request(`/api/capture/${encodeURIComponent(input.channel)}`, {
+                method: "DELETE"
+              });
+              await updateStatus();
+            } catch (error) {
+              showStatus(
+                `Could not stop channel ${input.channel}: ${error.message}`,
+                "error"
+              );
+              stop.disabled = false;
+            }
+          });
+          row.append(label, details, restart, stop);
+          inputStatusNode.append(row);
+        }
         if (state.running) {
-          const inputName = state.device_id === null
-            ? "default input"
-            : `input device ${state.device_id}`;
-          let message = `Input active: ${inputName}, channel ${state.channel}`;
+          let message = `Inputs active: ${(state.inputs || []).map(
+            (input) => `channel ${input.channel} on device ${input.device_id}`
+          ).join(", ")}`;
           if (warnings.length) {
             message += ` · Warning since start: ${warnings.join("; ")}. Some audio may have been lost.`;
           }
@@ -277,7 +336,7 @@
           showStatus(
             message,
             hasWarning ? "warning" : "running",
-            `Input active · channel ${state.channel}${state.audio_stalled ? " · No audio" : warnings.length ? " · Warning" : ""}`
+            `Inputs active${state.audio_stalled ? " · No audio" : warnings.length ? " · Warning" : ""}`
           );
         } else if (warnings.length) {
           showStatus(
@@ -288,11 +347,7 @@
         } else {
           showStatus("Input stopped.", "", "Input stopped");
         }
-        document.querySelectorAll("[data-channel]").forEach((button) => {
-          button.setAttribute("aria-pressed", String(button.dataset.channel === state.channel));
-        });
       } catch (error) {
-        stopInputButton.disabled = true;
         showStatus(`Backend unavailable: ${error.message}`, "error", "Backend unavailable");
       }
     }
@@ -333,26 +388,6 @@
     function scheduleStorageRefresh() {
       window.clearTimeout(storageRefreshTimer);
       storageRefreshTimer = window.setTimeout(loadStorage, 1500);
-    }
-
-    async function loadDevices() {
-      const devices = await request("/api/devices");
-      deviceSelect.replaceChildren();
-      if (!devices.length) {
-        const option = document.createElement("option");
-        option.textContent = "No audio inputs found";
-        option.value = "";
-        deviceSelect.append(option);
-        return;
-      }
-      for (const device of devices) {
-        const option = document.createElement("option");
-        option.value = device.id;
-        option.textContent = `${device.name} (${device.channels} input channels)`;
-        deviceSelect.append(option);
-      }
-      const status = await request("/api/status");
-      if (status.device_id !== null) deviceSelect.value = String(status.device_id);
     }
 
     function renderRecordings() {
@@ -632,38 +667,15 @@
       }
     }
 
-    document.querySelectorAll("[data-channel]").forEach((button) => {
-      button.addEventListener("click", async () => {
-        try {
-          await request(`/api/channel/${button.dataset.channel}`, { method: "POST" });
-          await updateStatus();
-        } catch (error) {
-          showStatus(error.message, "error");
-        }
-      });
-    });
-
-    document.querySelector("#use-device").addEventListener("click", async () => {
+    document.querySelector("#refresh").addEventListener("click", () => loadRecordings(true));
+    document.querySelector("#logout").addEventListener("click", async () => {
       try {
-        await request("/api/capture", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ device_id: deviceSelect.value ? Number(deviceSelect.value) : null })
-        });
-        await updateStatus();
+        await request("/api/logout", { method: "POST" });
+        window.location.assign("/login");
       } catch (error) {
         showStatus(error.message, "error");
       }
     });
-    stopInputButton.addEventListener("click", async () => {
-      try {
-        await request("/api/capture", { method: "DELETE" });
-        await updateStatus();
-      } catch (error) {
-        showStatus(`Could not stop input: ${error.message}`, "error");
-      }
-    });
-    document.querySelector("#refresh").addEventListener("click", () => loadRecordings(true));
     document.querySelector("#close-transcription").addEventListener("click", () => {
       transcriptionDialog.close();
     });
@@ -696,9 +708,6 @@
       loadRecordings(true);
     });
 
-    loadDevices().catch((error) => {
-      showStatus(`Could not list audio inputs: ${error.message}`, "error");
-    });
     loadRecordings(true);
     loadStorage();
     updateStatus();

@@ -130,10 +130,12 @@ class SpeechSegmenter:
 
 
 class AudioRecorder:
-    def __init__(self, recordings_dir: Path) -> None:
+    def __init__(self, recordings_dir: Path, channel: str = "16") -> None:
+        if channel not in CHANNELS:
+            raise ValueError(f"Unsupported channel: {channel}")
         self.recordings_dir = recordings_dir
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
-        self._channel = "16"
+        self._channel = channel
         self._channel_lock = threading.Lock()
         self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=200)
         self._stop_event = threading.Event()
